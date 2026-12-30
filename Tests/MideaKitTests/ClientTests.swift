@@ -396,4 +396,57 @@ private final class PausingExecutor: TaskExecutor {
     _ = await reconnecting.result
     #expect(await log.connections == 2)
   }
+
+  /// The read timeout bounds the wait for a reply (version 2), for a handshake reply,
+  /// and for the warm-up and reply that follow a handshake, and running out throws
+  /// without another connection.
+  @Test(.timeLimit(.minutes(1)), arguments: [(2, false), (3, false), (3, true)])
+  func readTimeoutIsHonored(version: Int, answersHandshake: Bool) async throws {
+    let log = RequestLog()
+    let device = try await FakeDevice.start { connection in
+      await log.connectionOpened()
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      if answersHandshake { try await connection.send(Data(try Self.handshakeReply())) }
+      try await Task.sleep(for: .seconds(30))
+    }
+    defer { device.stop() }
+
+    let credentials = DeviceCredentials(
+      name: "ac", id: deviceId, ip: "127.0.0.1", port: device.port, version: version,
+      token: Self.token, key: Self.key, serialNumber: nil)
+    let start = ContinuousClock.now
+    await #expect(throws: TimeoutError.self) {
+      try await MideaClient.withSession(credentials: credentials, readTimeout: 0.2) { client in
+        try await client.refresh()
+      }
+    }
+    #expect(start.duration(to: .now) < .seconds(4))
+    #expect(await log.connections == 1)
+  }
+
+  /// The connect timeout bounds the wait for a device that never answers, and running
+  /// out throws without waiting for another attempt.
+  @Test(.timeLimit(.minutes(1))) func connectTimeoutIsHonored() async throws {
+    let silent = try SilentPort()
+    defer { silent.close() }
+    let client = MideaClient(
+      host: "127.0.0.1", port: silent.number, deviceId: deviceId, version: 2, token: [],
+      key: [], connectTimeout: 0.2)
+    let start = ContinuousClock.now
+    await #expect(throws: TimeoutError.self) { try await client.refresh() }
+    #expect(start.duration(to: .now) < .seconds(1))
+  }
+
+  /// A NaN read timeout is refused before a toggle is sent, or even a connection opened.
+  @Test(.timeLimit(.minutes(1))) func notANumberReadTimeoutSendsNothing() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    let client = MideaClient(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2, token: [], key: [],
+      readTimeout: .nan)
+    await #expect(throws: InvalidTimeoutError.notANumber) { try await client.toggleDisplay() }
+    #expect(await log.connections == 0)
+  }
 }

@@ -15,7 +15,7 @@ extension Duration {
   private static let longestTimeout: TimeInterval = 100 * 365 * 24 * 3600
 
   /// The time to sleep for a timeout in seconds, limited to between zero and a century.
-  fileprivate init(timeout: TimeInterval) throws {
+  init(timeout: TimeInterval) throws {
     guard !timeout.isNaN else { throw InvalidTimeoutError.notANumber }
     self = .seconds(min(max(timeout, 0), Self.longestTimeout))
   }
@@ -139,7 +139,7 @@ public final class MideaConnection: @unchecked Sendable {
   ///   - port: The device's control port.
   ///   - deviceId: The device's numeric id.
   ///   - version: The device's LAN protocol version (2 or 3); selects the framing
-  ///     and whether ``authenticate(token:key:)`` is required.
+  ///     and whether ``authenticate(token:key:timeout:)`` is required.
   public init(host: String, port: UInt16, deviceId: UInt64, version: Int) {
     self.deviceId = deviceId
     self.version = version
@@ -224,11 +224,14 @@ public final class MideaConnection: @unchecked Sendable {
   /// - Parameters:
   ///   - token: The authentication token sent to the device.
   ///   - key: The key the handshake response is verified against.
+  ///   - timeout: How long, in seconds, to wait for the device's reply.
   /// - Throws: ``HandshakeError/rejected`` if the device refuses the token or its
-  ///   reply doesn't verify against `key`, or another error if the exchange fails.
-  public func authenticate(token: [UInt8], key: [UInt8]) async throws {
+  ///   reply doesn't verify against `key`, ``TimeoutError`` if the timeout elapses,
+  ///   ``InvalidTimeoutError/notANumber`` if it is NaN, or another error if the
+  ///   exchange fails.
+  public func authenticate(token: [UInt8], key: [UInt8], timeout: TimeInterval = 8) async throws {
     try await writeRaw(encodeHandshake(token))
-    let packet = try await readPacket()
+    let packet = try await readPacket(timeout: timeout)
     let data: [UInt8]
     do {
       data = try process(packet)
@@ -248,7 +251,8 @@ public final class MideaConnection: @unchecked Sendable {
   ///
   /// - Parameter frame: The application command frame to send.
   /// - Throws: ``ProtocolError/notAuthenticated`` if a version-3 connection hasn't
-  ///   finished ``authenticate(token:key:)``, or a network error if the send fails.
+  ///   finished ``authenticate(token:key:timeout:)``, or a network error if the send
+  ///   fails.
   public func sendApplicationFrame(_ frame: [UInt8]) async throws {
     let packet = try V2Packet.encode(deviceId: deviceId, command: frame)
     // V3 wraps the 0x5A5A packet in the encrypted 8370 layer; V2 sends it bare.
@@ -379,7 +383,7 @@ public final class MideaConnection: @unchecked Sendable {
   /// across a timeout, so the stream stays in sync and a later read resumes
   /// cleanly, and a timer that fires just too late is ignored by every read but
   /// the one that armed it.
-  private func readPacket(timeout: TimeInterval = 8) async throws -> [UInt8] {
+  private func readPacket(timeout: TimeInterval) async throws -> [UInt8] {
     let limit = try Duration(timeout: timeout)
     startPump()
     if let terminalError { throw terminalError }

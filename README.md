@@ -58,6 +58,15 @@ let state = try await MideaClient.withSession(credentials: credentials) { client
 }
 ```
 
+The timeouts, in seconds, can be changed. By default, opening a connection waits up
+to 6 seconds, and each read from the AC, including its handshake reply, up to 8. One
+call can take several of these waits.
+
+```swift
+let client = MideaClient(
+    credentials: credentials, connectTimeout: 3, readTimeout: 5)
+```
+
 Setup throws `CloudError.loginRejected` when the cloud rejects the email or
 password, and `SetupError.notInAccount` when the AC isn't registered to that
 account, so an app can tell the two apart. When no device can be set up, the

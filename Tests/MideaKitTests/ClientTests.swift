@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 import Testing
 
 @testable import MideaKit
@@ -32,6 +33,25 @@ private actor Settings {
     current = setting
     stored += 1
     return stored
+  }
+}
+
+/// Runs jobs in order, except that those arriving while paused wait until it resumes.
+private final class PausingExecutor: TaskExecutor {
+  private let queue = DispatchQueue(label: "PausingExecutor")
+  private let paused = Atomic(false)
+
+  func enqueue(_ job: consuming ExecutorJob) {
+    let job = UnownedJob(job)
+    queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+  }
+
+  func pause() {
+    if !paused.exchange(true, ordering: .relaxed) { queue.suspend() }
+  }
+
+  func resume() {
+    if paused.exchange(false, ordering: .relaxed) { queue.resume() }
   }
 }
 
@@ -69,14 +89,36 @@ private actor Settings {
     }
   }
 
+  /// A device that closes every connection on its first request.
+  private func startDroppingDevice(log: RequestLog) async throws -> FakeDevice {
+    try await FakeDevice.start { connection in
+      await log.connectionOpened()
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+    }
+  }
+
   private static let token = [UInt8](repeating: 0, count: 64)
-  private static let key = [UInt8](repeating: 0, count: 32)
+  static let key = [UInt8](repeating: 0, count: 32)
+  /// The secret in `handshakeReply`, which the session key is derived from.
+  static let secret = [UInt8](repeating: 1, count: 32)
 
   /// A version-3 handshake reply that verifies against `key`.
-  private static func handshakeReply() throws -> [UInt8] {
-    let secret = [UInt8](repeating: 1, count: 32)
+  static func handshakeReply(key: [UInt8] = ClientTests.key) throws -> [UInt8] {
     let header: [UInt8] = [0x83, 0x70, 0x00, 0x40, 0x20, 0x01, 0x00, 0x00]
     return header + (try Crypto.encryptCBC(key: key, secret)) + Crypto.sha256(secret)
+  }
+
+  /// A version-3 state report, encrypted for a session that `key` opened.
+  static func encryptedStateReply(key: [UInt8]) throws -> [UInt8] {
+    let packet = try V2Packet.encode(deviceId: 1, command: stateResponse)
+    let padding = (16 - (packet.count + 2) % 16) % 16
+    let length = packet.count + padding + 32
+    let header: [UInt8] = [
+      0x83, 0x70, UInt8(length >> 8), UInt8(length & 0xFF), 0x20, UInt8(padding << 4 | 0x3),
+    ]
+    let payload = [0, 0] + packet + [UInt8](repeating: 0, count: padding)
+    let encrypted = try Crypto.encryptCBC(key: Crypto.xor(secret, key), payload)
+    return header + encrypted + Crypto.sha256(header + payload)
   }
 
   private func client(port: UInt16, version: Int = 2) -> MideaClient {
@@ -109,8 +151,8 @@ private actor Settings {
     #expect(await log.pipelined == false)
   }
 
-  /// A call cancelled while it waits its turn throws without reaching the device,
-  /// and the call it was queued behind still finishes.
+  /// A call cancelled while it waits its turn throws at once without reaching the device,
+  /// and the calls before and behind it still finish, one at a time.
   @Test(.timeLimit(.minutes(1))) func cancelledQueuedCallDoesNotRun() async throws {
     let log = RequestLog()
     let device = try await startDevice(log: log, replyDelay: .seconds(1))
@@ -118,16 +160,88 @@ private actor Settings {
 
     let client = client(port: device.port)
     async let slow = client.refresh()
-    // Let the slow refresh take its turn before the second one queues behind it.
+    // Let each call take its turn before the next one queues behind it.
     try await Task.sleep(for: .milliseconds(200))
-
     let queued = Task { try await client.refresh() }
+    try await Task.sleep(for: .milliseconds(100))
+    async let behind = client.refresh()
+    try await Task.sleep(for: .milliseconds(100))
+
     queued.cancel()
     let result = await queued.result
-
     #expect(throws: CancellationError.self) { try result.get() }
-    #expect(try await slow.targetTemperature == 22.0)
     #expect(await log.requests == 1)
+    let start = ContinuousClock.now
+    #expect(try await slow.targetTemperature == 22.0)
+    #expect(start.duration(to: .now) >= .milliseconds(200))
+    #expect(try await behind.targetTemperature == 22.0)
+    #expect(await log.requests == 2)
+    #expect(await log.pipelined == false)
+    await client.disconnect()
+  }
+
+  /// A cancelled disconnect still closes the connection, but only once the call before it
+  /// is done.
+  @Test(.timeLimit(.minutes(1))) func cancelledDisconnectClosesInTurn() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log, replyDelay: .milliseconds(500))
+    defer { device.stop() }
+
+    let client = client(port: device.port)
+    async let slow = client.refresh()
+    try await Task.sleep(for: .milliseconds(200))
+    let disconnecting = Task { await client.disconnect() }
+    disconnecting.cancel()
+
+    #expect(try await slow.targetTemperature == 22.0)
+    await disconnecting.value
+    #expect(await log.connections == 1)
+    _ = try await client.refresh()
+    #expect(await log.connections == 2)
+    await client.disconnect()
+  }
+
+  /// A call cancelled after its last reply arrives but before it returns throws, and leaves
+  /// no dead connection behind. Version 3 connects, and version 2 refreshes.
+  @Test(.timeLimit(.minutes(1)), arguments: [2, 3])
+  func cancelAsReplyArrivesDropsConnection(version: Int) async throws {
+    let deviceId = self.deviceId
+    let executor = PausingExecutor()
+    let (arrivals, arrival) = AsyncStream<Void>.makeStream()
+    let device = try await FakeDevice.start { connection in
+      if version == 3 {
+        _ = try await connection.receive(atLeast: 1, atMost: 65536)
+        try await connection.send(Data(try Self.handshakeReply()))
+      }
+      let reply =
+        version == 3
+        ? try Self.encryptedStateReply(key: Self.key)
+        : try V2Packet.encode(deviceId: deviceId, command: Self.stateResponse)
+      while try await !connection.receive(atLeast: 1, atMost: 65536).metadata.endOfStream {
+        // Let the client start waiting for the reply, so that only its arrival is held up.
+        try await Task.sleep(for: .milliseconds(100))
+        executor.pause()
+        try await connection.send(Data(reply))
+        try await Task.sleep(for: .milliseconds(100))
+        arrival.yield()
+      }
+    }
+    defer { device.stop() }
+
+    // A dispatch queue can't be released while suspended.
+    defer { executor.resume() }
+
+    let client = client(port: device.port, version: version)
+    let call = Task(executorPreference: executor) {
+      if version == 3 { try await client.connect() } else { _ = try await client.refresh() }
+    }
+    for await _ in arrivals { break }
+    call.cancel()
+    executor.resume()
+    let result = await call.result
+    #expect(throws: CancellationError.self) { try result.get() }
+
+    #expect(try await client.refresh().targetTemperature == 22.0)
     await client.disconnect()
   }
 
@@ -240,6 +354,22 @@ private actor Settings {
       try await client(port: device.port).apply { $0.targetTemperature = .nan }
     }
     #expect(await log.requests == 1)
+  }
+
+  /// Cancelling a call while it waits to reconnect ends it without another connection.
+  @Test(.timeLimit(.minutes(1))) func cancelledCallDoesNotReconnect() async throws {
+    let log = RequestLog()
+    let device = try await startDroppingDevice(log: log)
+    defer { device.stop() }
+
+    let client = client(port: device.port)
+    let refreshing = Task { try await client.refresh() }
+    try await Task.sleep(for: .milliseconds(500))
+    refreshing.cancel()
+    let result = await refreshing.result
+
+    #expect(throws: CancellationError.self) { try result.get() }
+    #expect(await log.connections == 1)
   }
 
   /// Cancelling a connect during its warm-up throws, and the next call opens a new connection.

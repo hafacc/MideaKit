@@ -450,7 +450,13 @@ public final class MideaConnection: @unchecked Sendable {
     // A caller that skips connect() still needs the pump, both to open the socket
     // and to notice the peer closing it.
     startPump()
-    try await connection.send(Data(data))
+    do {
+      try await connection.send(Data(data))
+    } catch {
+      // A send cut short by cancellation throws a network error, which reads as a drop.
+      try Task.checkCancellation()
+      throw error
+    }
   }
 
   private func be16(_ value: UInt16) -> [UInt8] {

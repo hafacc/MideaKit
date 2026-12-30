@@ -362,4 +362,28 @@ import Testing
     let result = await sending.result
     #expect(throws: CancellationError.self) { try result.get() }
   }
+
+  /// Disconnecting closes this side's socket even if the device closed its own first.
+  @Test(.timeLimit(.minutes(1))) func disconnectClosesAfterDevice() async throws {
+    let (endOfStream, report) = AsyncStream<Void>.makeStream()
+    let device = try await FakeDevice.start { connection in
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      try await connection.send(Data([0x5A]), endOfStream: true)
+      _ = try? await connection.receive(atLeast: 1, atMost: 65536)
+      report.finish()
+    }
+    defer { device.stop() }
+
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2)
+    try await connection.connect()
+    try await connection.sendApplicationFrame([0xAA, 0x01, 0x02])
+    await #expect(throws: ProtocolError.connectionClosed) {
+      try await connection.readApplicationFrame(timeout: 3)
+    }
+
+    connection.disconnect()
+    for await _ in endOfStream {}
+    withExtendedLifetime(connection) {}
+  }
 }

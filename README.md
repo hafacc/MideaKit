@@ -67,6 +67,11 @@ let client = MideaClient(
     credentials: credentials, connectTimeout: 3, readTimeout: 5)
 ```
 
+An AC may take about a second to free a connection, so a new one waits until
+`reconnectDelay` has passed since this process last closed one to the same AC. The
+default of 1 second isn't measured: raise it for an AC that takes longer, or set it to 0
+to never wait. `Setup.run` and `Setup.credentials` take it too.
+
 Setup throws `CloudError.loginRejected` when the cloud rejects the email or
 password, and `SetupError.notInAccount` when the AC isn't registered to that
 account, so an app can tell the two apart. When no device can be set up, the

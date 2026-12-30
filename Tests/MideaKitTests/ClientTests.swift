@@ -17,9 +17,11 @@ private actor RequestLog {
     connections += 1
   }
 
-  func requestReceived(bytesLeftOver: Bool) {
+  /// Count a request and return how many have arrived.
+  func requestReceived(bytesLeftOver: Bool) -> Int {
     requests += 1
     if bytesLeftOver { pipelined = true }
+    return requests
   }
 }
 
@@ -63,9 +65,10 @@ private final class PausingExecutor: TaskExecutor {
     "aa23ac00000000000303c00146507f7f000000000064580000000000000000000000001a")!
 
   /// A version-2 device that answers every request with `stateResponse` after
-  /// `replyDelay`, recording what it saw in `log`.
+  /// `replyDelay`, recording what it saw in `log`. It closes the connection instead
+  /// of answering request number `unanswered`.
   private func startDevice(
-    log: RequestLog, replyDelay: Duration = .zero
+    log: RequestLog, replyDelay: Duration = .zero, unanswered: Int? = nil
   ) async throws -> FakeDevice {
     let deviceId = self.deviceId
     return try await FakeDevice.start { connection in
@@ -79,7 +82,8 @@ private final class PausingExecutor: TaskExecutor {
           guard total >= 6, pending.count >= total else { break }
           _ = try V2Packet.decode(Array(pending[0..<total]))
           pending.removeFirst(total)
-          await log.requestReceived(bytesLeftOver: !pending.isEmpty)
+          let request = await log.requestReceived(bytesLeftOver: !pending.isEmpty)
+          if request == unanswered { return }
           try await Task.sleep(for: replyDelay)
           let reply = try V2Packet.encode(deviceId: deviceId, command: Self.stateResponse)
           try await connection.send(Data(reply))
@@ -121,10 +125,12 @@ private final class PausingExecutor: TaskExecutor {
     return header + encrypted + Crypto.sha256(header + payload)
   }
 
-  private func client(port: UInt16, version: Int = 2) -> MideaClient {
+  private func client(
+    port: UInt16, version: Int = 2, reconnectDelay: TimeInterval = 0
+  ) -> MideaClient {
     MideaClient(
       host: "127.0.0.1", port: port, deviceId: deviceId, version: version, token: Self.token,
-      key: Self.key)
+      key: Self.key, reconnectDelay: reconnectDelay)
   }
 
   /// Five refreshes fired at once all come back, and the device sees a single
@@ -356,13 +362,29 @@ private final class PausingExecutor: TaskExecutor {
     #expect(await log.requests == 1)
   }
 
+  /// A connection that drops once open is reopened after the delay and the request sent again.
+  @Test(.timeLimit(.minutes(1))) func droppedConnectionReconnects() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log, unanswered: 1)
+    defer { device.stop() }
+
+    let client = client(port: device.port, reconnectDelay: 0.3)
+    let start = ContinuousClock.now
+    #expect(try await client.refresh().targetTemperature == 22.0)
+    #expect(start.duration(to: .now) >= .milliseconds(300))
+    await client.disconnect()
+
+    #expect(await log.connections == 2)
+    #expect(await log.requests == 2)
+  }
+
   /// Cancelling a call while it waits to reconnect ends it without another connection.
   @Test(.timeLimit(.minutes(1))) func cancelledCallDoesNotReconnect() async throws {
     let log = RequestLog()
     let device = try await startDroppingDevice(log: log)
     defer { device.stop() }
 
-    let client = client(port: device.port)
+    let client = client(port: device.port, reconnectDelay: 3600)
     let refreshing = Task { try await client.refresh() }
     try await Task.sleep(for: .milliseconds(500))
     refreshing.cancel()
@@ -448,5 +470,98 @@ private final class PausingExecutor: TaskExecutor {
       readTimeout: .nan)
     await #expect(throws: InvalidTimeoutError.notANumber) { try await client.toggleDisplay() }
     #expect(await log.connections == 0)
+  }
+
+  /// A second client waits out the delay after the first one's connection closes,
+  /// whether the first disconnects or is only released.
+  @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+  func laterClientWaitsForDelay(disconnects: Bool) async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    let start = ContinuousClock.now
+    do {
+      let first = client(port: device.port)
+      _ = try await first.refresh()
+      if disconnects { await first.disconnect() }
+    }
+    let second = client(port: device.port, reconnectDelay: 0.3)
+    _ = try await second.refresh()
+    #expect(start.duration(to: .now) >= .milliseconds(300))
+    await second.disconnect()
+    #expect(await log.connections == 2)
+  }
+
+  /// A delay without end holds up neither the first connection nor one to another port.
+  @Test(.timeLimit(.minutes(1))) func otherPortDoesNotWait() async throws {
+    let log = RequestLog()
+    let devices = [try await startDevice(log: log), try await startDevice(log: log)]
+    defer { for device in devices { device.stop() } }
+
+    for device in devices {
+      let client = client(port: device.port, reconnectDelay: .infinity)
+      _ = try await client.refresh()
+      await client.disconnect()
+    }
+    #expect(await log.connections == 2)
+  }
+
+  /// A delay of zero or less turns the wait off.
+  @Test(.timeLimit(.minutes(1)), arguments: [0, -1, -TimeInterval.infinity])
+  func zeroDelayDoesNotWait(delay: TimeInterval) async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    let client = client(port: device.port, reconnectDelay: delay)
+    _ = try await client.refresh()
+    await client.disconnect()
+    let start = ContinuousClock.now
+    _ = try await client.refresh()
+    #expect(start.duration(to: .now) < .seconds(1))
+    await client.disconnect()
+  }
+
+  /// A NaN delay is refused without connecting.
+  @Test(.timeLimit(.minutes(1))) func notANumberDelayThrows() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    await #expect(throws: InvalidTimeoutError.notANumber) {
+      try await client(port: device.port, reconnectDelay: .nan).refresh()
+    }
+    #expect(await log.connections == 0)
+  }
+
+  /// A connect that times out may still have been accepted, so the next one waits.
+  @Test(.timeLimit(.minutes(1))) func timedOutConnectStartsDelay() async throws {
+    let silent = try SilentPort()
+    defer { silent.close() }
+
+    let client = MideaClient(
+      host: "127.0.0.1", port: silent.number, deviceId: deviceId, version: 2, token: [],
+      key: [], connectTimeout: 0, reconnectDelay: 0.3)
+    let start = ContinuousClock.now
+    for _ in 0..<2 {
+      await #expect(throws: TimeoutError.self) { try await client.refresh() }
+    }
+    #expect(start.duration(to: .now) >= .milliseconds(300))
+  }
+
+  /// A connection that failed its handshake did open, so the next one waits.
+  @Test(.timeLimit(.minutes(1))) func failedHandshakeStartsDelay() async throws {
+    let log = RequestLog()
+    let device = try await startDroppingDevice(log: log)
+    defer { device.stop() }
+
+    let client = client(port: device.port, version: 3, reconnectDelay: 0.3)
+    let start = ContinuousClock.now
+    for _ in 0..<2 {
+      await #expect(throws: (any Error).self) { try await client.refresh() }
+    }
+    #expect(start.duration(to: .now) >= .milliseconds(300))
+    #expect(await log.connections == 2)
   }
 }

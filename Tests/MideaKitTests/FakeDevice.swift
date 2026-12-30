@@ -26,6 +26,8 @@ struct FakeDevice {
     // The port is only assigned once `run` has brought the listener up.
     for _ in 0..<150 {
       if let port = listener.port, port.rawValue != 0 {
+        // An earlier test may have closed a connection to a device on the same port.
+        LastClosed.forget(port: port.rawValue)
         return FakeDevice(port: port.rawValue, acceptLoop: acceptLoop)
       }
       try await Task.sleep(for: .milliseconds(20))
@@ -59,6 +61,7 @@ struct SilentPort {
     }
     guard bound else { throw FakeDeviceError.neverBound }
     number = UInt16(bigEndian: address.sin_port)
+    LastClosed.forget(port: number)
   }
 
   func close() {
@@ -69,4 +72,10 @@ struct SilentPort {
 enum FakeDeviceError: Error {
   case neverListened
   case neverBound
+}
+
+extension LastClosed {
+  static func forget(port: UInt16) {
+    times.withLock { $0[Address(host: "127.0.0.1", port: port)] = nil }
+  }
 }

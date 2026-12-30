@@ -9,7 +9,7 @@ MideaKit discovers air conditioners on the local network, fetches each device's
 token/key from Midea's SmartHome cloud once, and from then on controls them
 entirely over the LAN. The cloud only hands out keys for devices registered to
 the signed-in account, so sign in with the MSmartHome account the devices were
-added to. Run ``Setup/run(account:password:devices:)`` once, persist the returned
+added to. Run ``Setup/run(account:password:devices:reconnectDelay:)`` once, persist the returned
 ``DeviceCredentials``, and reuse a
 ``MideaClient`` for all subsequent control.
 

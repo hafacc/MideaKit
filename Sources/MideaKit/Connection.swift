@@ -1,10 +1,11 @@
 import Foundation
 import Network
+import Synchronization
 
 /// Thrown when a connect or read does not complete within its timeout.
 public struct TimeoutError: Error {}
 
-/// A timeout that isn't a number.
+/// A timeout or delay that isn't a number.
 public enum InvalidTimeoutError: Error {
   /// The value is NaN.
   case notANumber
@@ -18,6 +19,30 @@ extension Duration {
   init(timeout: TimeInterval) throws {
     guard !timeout.isNaN else { throw InvalidTimeoutError.notANumber }
     self = .seconds(min(max(timeout, 0), Self.longestTimeout))
+  }
+}
+
+/// When this process last closed a connection to each device, shared by every client.
+enum LastClosed {
+  struct Address: Hashable {
+    let host: String
+    let port: UInt16
+  }
+
+  static let times = Mutex<[Address: ContinuousClock.Instant]>([:])
+
+  /// Note that a connection to `address` closed just now.
+  static func record(_ address: Address) {
+    times.withLock { $0[address] = .now }
+  }
+
+  /// Wait until `delay` has passed since the last close to `address`, if there was one.
+  static func wait(_ delay: Duration, after address: Address) async throws {
+    try Task.checkCancellation()
+    // Another client may close a connection to the same device during the sleep.
+    while let ready = times.withLock({ $0[address] })?.advanced(by: delay), ready > .now {
+      try await Task.sleep(until: ready, clock: .continuous)
+    }
   }
 }
 
@@ -116,9 +141,10 @@ private struct FrameBuffer {
 /// `@unchecked Sendable` because the receive pump is the sole owner of its frame
 /// buffer and hands finished packets over through an `AsyncStream`, while the
 /// reader-side state (`events`, `terminalError`, `timeoutToken`, `packetId`,
-/// `localKey`, `pumpTask`) is only touched by that single driving task.
+/// `localKey`, `pumpTask`, `mayBeOpen`) is only touched by that single driving task.
 public final class MideaConnection: @unchecked Sendable {
-  private let connection: NetworkConnection<TCP>
+  private var connection: NetworkConnection<TCP>?
+  private let address: LastClosed.Address
   private let deviceId: UInt64
   private let version: Int
 
@@ -131,6 +157,8 @@ public final class MideaConnection: @unchecked Sendable {
   private var localKey: [UInt8]?
 
   private var pumpTask: Task<Void, Never>?
+  // Whether the device may have accepted the connection, even if this side never heard of it.
+  private var mayBeOpen = false
 
   /// Create a connection to the device. No socket is opened until ``connect(timeout:)``.
   ///
@@ -143,6 +171,7 @@ public final class MideaConnection: @unchecked Sendable {
   public init(host: String, port: UInt16, deviceId: UInt64, version: Int) {
     self.deviceId = deviceId
     self.version = version
+    self.address = LastClosed.Address(host: host, port: port)
     self.connection = NetworkConnection(
       to: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
     ) {
@@ -154,13 +183,14 @@ public final class MideaConnection: @unchecked Sendable {
   }
 
   deinit {
-    pumpTask?.cancel()
+    disconnect()
   }
 
   /// Open the TCP socket, returning once the connection is ready. A refused or
   /// unreachable endpoint only puts the connection in a waiting state, which the
   /// network stack retries on its own, so the connect keeps waiting for it to
-  /// come up until the timeout runs out.
+  /// come up until the timeout runs out. This doesn't leave a gap after an earlier
+  /// connection to the device; only ``MideaClient`` waits out its `reconnectDelay`.
   ///
   /// - Parameter timeout: How long, in seconds, to wait for the connection.
   ///   Infinity waits forever; zero or less times out at once unless the
@@ -170,6 +200,7 @@ public final class MideaConnection: @unchecked Sendable {
   ///   connection fails outright.
   public func connect(timeout: TimeInterval = 6) async throws {
     let limit = try Duration(timeout: timeout)
+    guard let connection else { throw ProtocolError.connectionClosed }
     // A send never reports a failed connect and a receive only does so once the
     // endpoint has answered, so the state handler is the only timely signal that
     // the connect succeeded or failed. Installing it before reading `state`
@@ -216,6 +247,12 @@ public final class MideaConnection: @unchecked Sendable {
   /// Close the socket.
   public func disconnect() {
     pumpTask?.cancel()
+    // Once the device has closed its side the pump is done, and only a release closes ours.
+    connection = nil
+    if mayBeOpen {
+      mayBeOpen = false
+      LastClosed.record(address)
+    }
   }
 
   /// Perform the V3 key handshake and derive the session key used to encrypt
@@ -427,7 +464,8 @@ public final class MideaConnection: @unchecked Sendable {
   /// connection, not `self`, so a dropped ``MideaConnection`` can still deinit
   /// while a receive is pending.
   private func startPump() {
-    guard pumpTask == nil else { return }
+    guard pumpTask == nil, let connection else { return }
+    mayBeOpen = true
     pumpTask = Task { [connection, eventContinuation, version] in
       var frames = FrameBuffer()
       while true {
@@ -454,6 +492,7 @@ public final class MideaConnection: @unchecked Sendable {
     // A caller that skips connect() still needs the pump, both to open the socket
     // and to notice the peer closing it.
     startPump()
+    guard let connection else { throw ProtocolError.connectionClosed }
     do {
       try await connection.send(Data(data))
     } catch {

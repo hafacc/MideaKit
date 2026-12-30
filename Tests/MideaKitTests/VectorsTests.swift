@@ -59,7 +59,7 @@ import Testing
       targetHumidity: UInt8(params["target_humidity"] as! Int))
     var command = SetState(from: state)
     command.beep = params["beep"] as! Bool
-    expectBodyMatches(command.encode(), setState["frame"] as! String)
+    expectBodyMatches(try command.encode(), setState["frame"] as! String)
   }
 
   @Test func udpid() throws {

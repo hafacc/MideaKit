@@ -164,13 +164,13 @@ public actor MideaClient {
   ///
   /// - Parameter set: The complete state to send to the device.
   /// - Returns: The device's state after applying the change.
-  /// - Throws: ``TimeoutError`` if the device doesn't answer in time,
-  ///   ``HandshakeError/rejected`` if the token/key is wrong, a ``ProtocolError``
-  ///   if the exchange fails, or a network error if the device can't be reached.
+  /// - Throws: ``SetStateError/targetTemperatureNotANumber`` if the target temperature
+  ///   is NaN, or the same errors as ``refresh()``.
   public func apply(_ set: SetState) async throws -> ACState {
-    try await serialized {
+    let command = try set.encode()
+    return try await serialized {
       try await withConnection { connection in
-        try await connection.sendApplicationFrame(set.encode())
+        try await connection.sendApplicationFrame(command)
         return try await self.readState(connection)
       }
     }
@@ -213,9 +213,8 @@ public actor MideaClient {
   /// - Parameter change: A closure that mutates a ``SetState`` seeded from the
   ///   device's current state.
   /// - Returns: The device's state after applying the change.
-  /// - Throws: ``TimeoutError`` if the device doesn't answer in time,
-  ///   ``HandshakeError/rejected`` if the token/key is wrong, a ``ProtocolError``
-  ///   if the exchange fails, or a network error if the device can't be reached.
+  /// - Throws: ``SetStateError/targetTemperatureNotANumber`` if the target temperature
+  ///   is NaN, or the same errors as ``refresh()``.
   public func apply(_ change: sending (inout SetState) -> Void) async throws -> ACState {
     try await serialized {
       // The first attempt may reach the device and lose only its reply, so a retry resends the
@@ -232,7 +231,7 @@ public actor MideaClient {
           changed = seeded
           set = seeded
         }
-        let command = set.encode()
+        let command = try set.encode()
         // A report pushed since the state was read would pass for the change's reply.
         try await connection.discardBufferedPackets()
         try await connection.sendApplicationFrame(command)

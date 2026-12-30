@@ -277,7 +277,7 @@ public actor MideaClient {
       if version >= 3 {
         // V2 has no handshake, so no post-auth warm-up either.
         try await connection.authenticate(token: token, key: key)
-        await warmUp(connection)
+        try await warmUp(connection)
       }
     } catch {
       connection.disconnect()  // don't leak the half-open socket
@@ -292,16 +292,16 @@ public actor MideaClient {
   /// idempotent, so the lone probe is harmless. The reply is read with the normal
   /// timeout and fully consumed here — not read with a short ceiling and abandoned
   /// — so a slow unit's late answer can't linger in the buffer and desync every
-  /// later request from its response. If the device never answers, the read times
-  /// out and the first real call surfaces the failure.
-  private func warmUp(_ connection: MideaConnection) async {
-    try? await Task.sleep(for: warmUpFloor)
+  /// later request from its response. If the probe fails, the first real call
+  /// surfaces the failure; only cancellation is thrown from here.
+  private func warmUp(_ connection: MideaConnection) async throws {
+    try await Task.sleep(for: warmUpFloor)
     do {
       try await connection.sendApplicationFrame(Command.getState())
+      _ = try await connection.readApplicationFrame()
     } catch {
-      return
+      try Task.checkCancellation()
     }
-    _ = try? await connection.readApplicationFrame()
   }
 
   /// Run an operation on the live connection, reconnecting and retrying once if

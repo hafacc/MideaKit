@@ -82,4 +82,11 @@ import Testing
 
     #expect(Discovery.parse(data: data, ip: "10.0.0.7") == nil)
   }
+
+  /// A NaN timeout is refused rather than reported as an empty network.
+  @Test func notANumberTimeoutThrows() async {
+    await #expect(throws: InvalidTimeoutError.notANumber) {
+      try await Discovery.discover(timeout: .nan)
+    }
+  }
 }

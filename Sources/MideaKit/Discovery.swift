@@ -51,13 +51,15 @@ public enum Discovery {
   /// `timeout` seconds on a background thread.
   ///
   /// - Parameters:
-  ///   - timeout: How long, in seconds, to listen for replies.
+  ///   - timeout: How long, in seconds, to listen for replies. Zero or less
+  ///     returns at once with no devices, and infinity never returns.
   ///   - unicastTargets: IPv4 addresses to probe directly as well, for modules that
   ///     ignore broadcasts and answer only a probe sent to their own address. To find
   ///     such a module without knowing its address, pass every host on the subnet.
   /// - Returns: One entry per device that replied, de-duplicated by id, in the
   ///   order they answered.
-  /// - Throws: ``DiscoveryError/socketCreationFailed`` if the socket can't open.
+  /// - Throws: ``DiscoveryError/socketCreationFailed`` if the socket can't open, or
+  ///   ``InvalidTimeoutError/notANumber`` if the timeout is NaN.
   public static func discover(timeout: TimeInterval = 4, unicastTargets: [String] = [])
     async throws -> [DiscoveredDevice]
   {
@@ -73,15 +75,18 @@ public enum Discovery {
   /// calling thread for `timeout` seconds.
   ///
   /// - Parameters:
-  ///   - timeout: How long, in seconds, to listen for replies.
+  ///   - timeout: How long, in seconds, to listen for replies. Zero or less
+  ///     returns at once with no devices, and infinity never returns.
   ///   - unicastTargets: IPv4 addresses to probe directly as well, for modules that
   ///     ignore broadcasts.
   /// - Returns: One entry per device that replied, de-duplicated by id, in the
   ///   order they answered.
-  /// - Throws: ``DiscoveryError/socketCreationFailed`` if the socket can't open.
+  /// - Throws: ``DiscoveryError/socketCreationFailed`` if the socket can't open, or
+  ///   ``InvalidTimeoutError/notANumber`` if the timeout is NaN.
   public static func discover(timeout: TimeInterval = 4, unicastTargets: [String] = [])
     throws -> [DiscoveredDevice]
   {
+    guard !timeout.isNaN else { throw InvalidTimeoutError.notANumber }
     let fd = socket(AF_INET, SOCK_DGRAM, 0)
     guard fd >= 0 else { throw DiscoveryError.socketCreationFailed }
     defer { close(fd) }

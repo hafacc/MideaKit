@@ -85,8 +85,8 @@ enum Frame {
 
 /// A failure talking to a device over the LAN.
 ///
-/// ``MideaClient`` retries once after ``connectionClosed``; every other case is
-/// thrown to the caller as is.
+/// ``MideaClient`` reconnects once after ``connectionClosed`` on an open connection;
+/// every other case is thrown to the caller as is.
 public enum ProtocolError: Error, Equatable {
   /// A packet or frame was shorter than its format requires.
   case shortPacket

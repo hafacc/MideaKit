@@ -34,6 +34,9 @@ context and its work runs off the caller's actor. Calls on one client are
 serialized in the order they're made, so overlapping calls are safe: each waits
 its turn on the one connection, and starts its own timeout only when it runs.
 
+If a connection can't be opened, the call throws rather than trying again.
+``MideaClient`` describes when and how to try again.
+
 ## Topics
 
 ### Essentials

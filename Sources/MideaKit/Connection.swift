@@ -186,10 +186,10 @@ public final class MideaConnection: @unchecked Sendable {
     disconnect()
   }
 
-  /// Open the TCP socket, returning once the connection is ready. A refused or
-  /// unreachable endpoint only puts the connection in a waiting state, which the
-  /// network stack retries on its own, so the connect keeps waiting for it to
-  /// come up until the timeout runs out. This doesn't leave a gap after an earlier
+  /// Open the TCP socket, returning once the connection is ready. A refusal is
+  /// thrown at once, and trying again takes a new ``MideaConnection``. Anything
+  /// else that keeps the connection from opening yet, such as a host that can't be
+  /// found, is waited out until the timeout. This doesn't leave a gap after an earlier
   /// connection to the device; only ``MideaClient`` waits out its `reconnectDelay`.
   ///
   /// - Parameter timeout: How long, in seconds, to wait for the connection.
@@ -197,7 +197,7 @@ public final class MideaConnection: @unchecked Sendable {
   ///   connection is already open.
   /// - Throws: ``TimeoutError`` if the timeout elapses,
   ///   ``InvalidTimeoutError/notANumber`` if it is NaN, or a network error if the
-  ///   connection fails outright.
+  ///   connection is refused or fails outright.
   public func connect(timeout: TimeInterval = 6) async throws {
     let limit = try Duration(timeout: timeout)
     guard let connection else { throw ProtocolError.connectionClosed }
@@ -214,33 +214,45 @@ public final class MideaConnection: @unchecked Sendable {
 
     if connection.state == .ready {
       return
-    } else if case .failed(let error) = connection.state {
+    } else if let error = Self.connectError(in: connection.state) {
       throw error
     } else {
       // Nothing dials out until an operation asks for bytes, so the pump's first
       // receive is what actually opens the socket.
       startPump()
-      try await withThrowingTaskGroup(of: Void.self) { group in
-        group.addTask {
-          for await state in states {
-            switch state {
-            case .ready: return
-            case .failed(let error): throw error
-            // Waiting is the stack still retrying, not a verdict; only the timeout gives up.
-            default: continue
+      do {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+          group.addTask {
+            for await state in states {
+              if state == .ready { return }
+              if let error = Self.connectError(in: state) { throw error }
             }
+            throw CancellationError()
           }
-          throw CancellationError()
+          group.addTask {
+            try await Task.sleep(for: limit)
+            throw TimeoutError()
+          }
+          // Cancelling these two is safe: neither is inside a send or a receive,
+          // which is what would tear the whole connection down.
+          defer { group.cancelAll() }
+          _ = try await group.next()
         }
-        group.addTask {
-          try await Task.sleep(for: limit)
-          throw TimeoutError()
-        }
-        // Cancelling these two is safe: neither is inside a send or a receive,
-        // which is what would tear the whole connection down.
-        defer { group.cancelAll() }
-        _ = try await group.next()
+      } catch let error as NWError where error == .posix(.ECONNREFUSED) {
+        mayBeOpen = false
+        throw error
       }
+    }
+  }
+
+  /// The error that ends a connect in `state`, or nil if it may still succeed.
+  private static func connectError(in state: NetworkConnection<TCP>.State) -> NWError? {
+    switch state {
+    case .failed(let error): error
+    // A refused connection doesn't dial again when the device starts listening. Other
+    // reasons to wait can clear when the network path changes.
+    case .waiting(let error) where error == .posix(.ECONNREFUSED): error
+    default: nil
     }
   }
 

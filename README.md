@@ -49,6 +49,10 @@ _ = try await client.apply { set in
 }
 ```
 
+This form of `apply` reads the AC's state, changes the fields you set and sends it all
+back. The AC can keep reporting its old state for a while after a change, so a second
+`apply` soon after can undo the first. Put changes made close together in one `apply`.
+
 For one-off work, `withSession` builds a client, runs your closure, and
 disconnects afterwards — even if it throws:
 
@@ -127,12 +131,57 @@ model included — and its work runs on its own executor rather than the caller'
 It still owns one stateful connection, so calls on a client are serialized in
 the order they're made: overlapping calls from a polling timer, a UI action, and
 anywhere else are safe, and a call queued behind a slow one waits its turn, its
-own timeout starting only when it runs. A connection dropped while idle is
-re-established automatically, and only transport-level errors are retried
-(protocol, auth, and timeout errors surface immediately). A resent `apply`
-carries the state already worked out, so a relative change isn't applied twice.
-The cloud client, by contrast, is stateless after `login()` and fully `Sendable`,
-so `Setup` provisions all discovered devices concurrently.
+own timeout starting only when it runs. The cloud client, by contrast, is
+stateless after `login()` and fully `Sendable`, so `Setup` provisions all
+discovered devices concurrently.
+
+### Retries
+
+The AC accepts one connection at a time and may take about a second to free it after it
+closes. A connection opened too soon can be refused, dropped during the handshake,
+or go unanswered until it times out. So MideaKit leaves `reconnectDelay`, 1 second by
+default, between its own connections to one AC, whichever client in the process opened
+them. It can't see connections from other processes, such as a widget's, or other
+devices.
+
+When an open connection drops, `MideaClient` reconnects and sends again, once. A
+resent `apply` carries the state already worked out, so a relative change isn't
+applied twice. `toggleDisplay` is never sent twice; it reconnects only if the
+connection is found closed before the toggle is sent.
+
+When opening a connection fails, including that reconnect, MideaKit throws at once
+and leaves trying again to your app, which knows how long it can wait. The delay above
+doesn't replace that wait, since a refused connection doesn't start it. Wait 1 second and
+try again, then 2 seconds. Don't try faster: quick attempts may keep the AC busy.
+
+```swift
+import MideaKit
+import Network
+
+func refreshWithRetries(_ client: MideaClient) async throws -> ACState {
+    for seconds in [1, 2] {
+        do {
+            return try await client.refresh()
+        } catch let error
+            where error is NWError || error is TimeoutError
+            || error as? ProtocolError == .connectionClosed
+        {
+            try await Task.sleep(for: .seconds(seconds))
+        }
+    }
+    return try await client.refresh()
+}
+```
+
+- Try again only after those errors. A rejected handshake (`HandshakeError.rejected`)
+  or an invalid change (`SetStateError`) fails the same way every time.
+- A call that throws may still have taken effect. Repeating an `apply` of absolute values
+  is safe. Before repeating a relative one or `toggleDisplay`, wait and check with
+  `refresh()`, since the first reading may be old.
+- An app with little time in total should lower `connectTimeout` and `readTimeout`, to
+  leave room for another try.
+- If it still fails, the AC may have a new address. Run `Discovery.discover()`, find
+  the device with the same `id`, and make a new client with its `ip`.
 
 ### Token endianness
 

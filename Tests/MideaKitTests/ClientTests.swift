@@ -66,9 +66,10 @@ private final class PausingExecutor: TaskExecutor {
 
   /// A version-2 device that answers every request with `stateResponse` after
   /// `replyDelay`, recording what it saw in `log`. It closes the connection instead
-  /// of answering request number `unanswered`.
+  /// of answering request number `unanswered`, and after answering request number
+  /// `lastAnswered`.
   private func startDevice(
-    log: RequestLog, replyDelay: Duration = .zero, unanswered: Int? = nil
+    log: RequestLog, replyDelay: Duration = .zero, unanswered: Int? = nil, lastAnswered: Int? = nil
   ) async throws -> FakeDevice {
     let deviceId = self.deviceId
     return try await FakeDevice.start { connection in
@@ -87,6 +88,7 @@ private final class PausingExecutor: TaskExecutor {
           try await Task.sleep(for: replyDelay)
           let reply = try V2Packet.encode(deviceId: deviceId, command: Self.stateResponse)
           try await connection.send(Data(reply))
+          if request == lastAnswered { return }
         }
         if received.metadata.endOfStream { return }
       }
@@ -378,6 +380,85 @@ private final class PausingExecutor: TaskExecutor {
     #expect(await log.requests == 2)
   }
 
+  /// A connection that drops again after reconnecting throws.
+  @Test(.timeLimit(.minutes(1))) func secondDropThrows() async throws {
+    let log = RequestLog()
+    let device = try await startDroppingDevice(log: log)
+    defer { device.stop() }
+
+    await #expect(throws: (any Error).self) { try await client(port: device.port).refresh() }
+    #expect(await log.connections == 2)
+  }
+
+  /// A reconnect that fails after a drop throws its own error, without another attempt.
+  @Test(.timeLimit(.minutes(1))) func failedReconnectThrows() async throws {
+    let log = RequestLog()
+    let device = try await FakeDevice.start { connection in
+      await log.connectionOpened()
+      let connections = await log.connections
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      if connections == 1 {
+        try await connection.send(Data(try Self.handshakeReply()))
+      } else {
+        try await connection.send(
+          Data([0x83, 0x70, 0x00, 0x02, 0x20, 0x0F, 0x00, 0x00, 0x00, 0x00]))
+      }
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+    }
+    defer { device.stop() }
+
+    await #expect(throws: HandshakeError.rejected) {
+      try await client(port: device.port, version: 3).refresh()
+    }
+    #expect(await log.connections == 2)
+  }
+
+  /// A rejected key isn't tried again.
+  @Test(.timeLimit(.minutes(1))) func rejectedHandshakeIsNotRetried() async throws {
+    let log = RequestLog()
+    let device = try await FakeDevice.start { connection in
+      await log.connectionOpened()
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      try await connection.send(Data([0x83, 0x70, 0x00, 0x02, 0x20, 0x0F, 0x00, 0x00, 0x00, 0x00]))
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+    }
+    defer { device.stop() }
+
+    await #expect(throws: HandshakeError.rejected) {
+      try await client(port: device.port, version: 3).refresh()
+    }
+    #expect(await log.connections == 1)
+  }
+
+  /// A toggle on a connection the device closed while idle reconnects and is sent once.
+  @Test(.timeLimit(.minutes(1))) func toggleAfterIdleCloseIsSentOnce() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log, lastAnswered: 1)
+    defer { device.stop() }
+
+    let client = client(port: device.port)
+    _ = try await client.refresh()
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(try await client.toggleDisplay().targetTemperature == 22.0)
+    await client.disconnect()
+
+    #expect(await log.connections == 2)
+    #expect(await log.requests == 2)
+  }
+
+  /// A toggle whose reply is lost throws instead of being sent again.
+  @Test(.timeLimit(.minutes(1))) func toggleWithLostReplyIsSentOnce() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log, unanswered: 1)
+    defer { device.stop() }
+
+    await #expect(throws: (any Error).self) {
+      try await client(port: device.port).toggleDisplay()
+    }
+    #expect(await log.connections == 1)
+    #expect(await log.requests == 1)
+  }
+
   /// Cancelling a call while it waits to reconnect ends it without another connection.
   @Test(.timeLimit(.minutes(1))) func cancelledCallDoesNotReconnect() async throws {
     let log = RequestLog()
@@ -548,6 +629,14 @@ private final class PausingExecutor: TaskExecutor {
       await #expect(throws: TimeoutError.self) { try await client.refresh() }
     }
     #expect(start.duration(to: .now) >= .milliseconds(300))
+  }
+
+  /// A refused connection never opened, so the next one doesn't wait, even without end.
+  @Test(.timeLimit(.minutes(1))) func refusedConnectionDoesNotStartDelay() async throws {
+    let client = client(port: try await FakeDevice.closedPort(), reconnectDelay: .infinity)
+    for _ in 0..<2 {
+      await #expect(throws: NWError.posix(.ECONNREFUSED)) { try await client.refresh() }
+    }
   }
 
   /// A connection that failed its handshake did open, so the next one waits.

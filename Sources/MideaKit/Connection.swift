@@ -251,6 +251,32 @@ public final class MideaConnection: @unchecked Sendable {
     return try V2Packet.decode(version >= 3 ? try process(packet) : packet)
   }
 
+  /// Drop every packet received so far, so the next read returns the reply to the
+  /// next request rather than a report the device pushed while the connection was
+  /// idle. Throws if the stream has already ended, as every later read will.
+  func discardBufferedPackets() async throws {
+    if let terminalError { throw terminalError }
+
+    // The stream is first-in, first-out, so everything ahead of this marker was already waiting.
+    timeoutToken &+= 1
+    let marker = timeoutToken
+    eventContinuation.yield(.timeout(marker))
+    while let event = await events.next() {
+      switch event {
+      case .packet:
+        continue
+      case .timeout(let fired):
+        if fired == marker { return }
+      case .ended(let error):
+        terminalError = error
+        throw error
+      }
+    }
+    // As in `readPacket`, the stream only runs out when this task is cancelled.
+    terminalError = CancellationError()
+    throw CancellationError()
+  }
+
   private func nextPacketId() -> UInt16 {
     let id = packetId
     packetId = (packetId &+ 1) & 0xFFF

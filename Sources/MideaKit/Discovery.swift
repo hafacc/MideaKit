@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// A device found on the LAN by ``Discovery``.
 public struct DiscoveredDevice: Sendable {
@@ -52,23 +53,43 @@ public enum Discovery {
   ///
   /// - Parameters:
   ///   - timeout: How long, in seconds, to listen for replies. Zero or less
-  ///     returns at once with no devices, and infinity never returns.
+  ///     returns at once with no devices, and infinity listens until the task is
+  ///     cancelled.
   ///   - unicastTargets: IPv4 addresses to probe directly as well, for modules that
   ///     ignore broadcasts and answer only a probe sent to their own address. To find
   ///     such a module without knowing its address, pass every host on the subnet.
   /// - Returns: One entry per device that replied, de-duplicated by id, in the
   ///   order they answered.
-  /// - Throws: ``DiscoveryError/socketCreationFailed`` if the socket can't open, or
-  ///   ``InvalidTimeoutError/notANumber`` if the timeout is NaN.
+  /// - Throws: ``DiscoveryError/socketCreationFailed`` if the socket can't open,
+  ///   ``InvalidTimeoutError/notANumber`` if the timeout is NaN, or
+  ///   `CancellationError` if the task is cancelled, which also stops listening.
   public static func discover(timeout: TimeInterval = 4, unicastTargets: [String] = [])
     async throws -> [DiscoveredDevice]
   {
-    try await withCheckedThrowingContinuation { continuation in
-      DispatchQueue.global(qos: .userInitiated).async {
-        continuation.resume(
-          with: Result { try discover(timeout: timeout, unicastTargets: unicastTargets) })
+    try await discover(timeout: timeout, targets: broadcastAddresses().union(unicastTargets))
+  }
+
+  /// Probe only `targets`, listening for `timeout` seconds on a background thread.
+  static func discover(timeout: TimeInterval, targets: Set<String>)
+    async throws -> [DiscoveredDevice]
+  {
+    let cancelled = Atomic(false)
+    let found = try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+          continuation.resume(
+            with: Result {
+              try listen(timeout: timeout, targets: targets) {
+                cancelled.load(ordering: .relaxed)
+              }
+            })
+        }
       }
+    } onCancel: {
+      cancelled.store(true, ordering: .relaxed)
     }
+    try Task.checkCancellation()
+    return found
   }
 
   /// Broadcast the discovery probe and collect replying devices, blocking the
@@ -86,6 +107,14 @@ public enum Discovery {
   public static func discover(timeout: TimeInterval = 4, unicastTargets: [String] = [])
     throws -> [DiscoveredDevice]
   {
+    try listen(timeout: timeout, targets: broadcastAddresses().union(unicastTargets)) { false }
+  }
+
+  /// Probe and collect replies until `timeout` seconds pass or `isCancelled` returns
+  /// true, which is checked at least every 300 ms.
+  private static func listen(
+    timeout: TimeInterval, targets: Set<String>, isCancelled: () -> Bool
+  ) throws -> [DiscoveredDevice] {
     guard !timeout.isNaN else { throw InvalidTimeoutError.notANumber }
     let fd = socket(AF_INET, SOCK_DGRAM, 0)
     guard fd >= 0 else { throw DiscoveryError.socketCreationFailed }
@@ -98,9 +127,6 @@ public enum Discovery {
     setsockopt(
       fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
 
-    var targets = Set(broadcastAddresses())
-    targets.insert("255.255.255.255")
-    targets.formUnion(unicastTargets)
     for target in targets {
       for port in ports {
         send(probe, to: target, port: port, fd: fd)
@@ -111,7 +137,7 @@ public enum Discovery {
     var seen: Set<UInt64> = []
     var buffer = [UInt8](repeating: 0, count: 8192)
     let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
+    while Date() < deadline, !isCancelled() {
       var from = sockaddr_in()
       var fromLength = socklen_t(MemoryLayout<sockaddr_in>.size)
       let count = withUnsafeMutablePointer(to: &from) { pointer in
@@ -180,9 +206,9 @@ public enum Discovery {
     }
   }
 
-  /// Subnet-directed broadcast addresses of all up IPv4 interfaces.
-  private static func broadcastAddresses() -> [String] {
-    var addresses: [String] = []
+  /// The limited broadcast address and the subnet-directed ones of all up IPv4 interfaces.
+  private static func broadcastAddresses() -> Set<String> {
+    var addresses: Set = ["255.255.255.255"]
     var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddrPointer) == 0 else { return addresses }
     defer { freeifaddrs(ifaddrPointer) }
@@ -204,7 +230,7 @@ public enum Discovery {
         if let presentation = inet_ntop(
           AF_INET, &addr.sin_addr, &host, socklen_t(INET_ADDRSTRLEN))
         {
-          addresses.append(String(cString: presentation))
+          addresses.insert(String(cString: presentation))
         }
       }
       current = interface.pointee.ifa_next

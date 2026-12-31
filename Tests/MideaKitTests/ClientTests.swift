@@ -39,7 +39,7 @@ private actor Settings {
   private let deviceId: UInt64 = 0x0000_0102_0304
 
   /// Captured from a real unit; parses as a 0xC0 state response at 22 °C.
-  private static let stateResponse = Hex.decode(
+  static let stateResponse = Hex.decode(
     "aa23ac00000000000303c00146507f7f000000000064580000000000000000000000001a")!
 
   /// A version-2 device that answers every request with `stateResponse` after
@@ -69,8 +69,20 @@ private actor Settings {
     }
   }
 
-  private func client(port: UInt16) -> MideaClient {
-    MideaClient(host: "127.0.0.1", port: port, deviceId: deviceId, version: 2, token: [], key: [])
+  private static let token = [UInt8](repeating: 0, count: 64)
+  private static let key = [UInt8](repeating: 0, count: 32)
+
+  /// A version-3 handshake reply that verifies against `key`.
+  private static func handshakeReply() throws -> [UInt8] {
+    let secret = [UInt8](repeating: 1, count: 32)
+    let header: [UInt8] = [0x83, 0x70, 0x00, 0x40, 0x20, 0x01, 0x00, 0x00]
+    return header + (try Crypto.encryptCBC(key: key, secret)) + Crypto.sha256(secret)
+  }
+
+  private func client(port: UInt16, version: Int = 2) -> MideaClient {
+    MideaClient(
+      host: "127.0.0.1", port: port, deviceId: deviceId, version: version, token: Self.token,
+      key: Self.key)
   }
 
   /// Five refreshes fired at once all come back, and the device sees a single
@@ -228,5 +240,30 @@ private actor Settings {
       try await client(port: device.port).apply { $0.targetTemperature = .nan }
     }
     #expect(await log.requests == 1)
+  }
+
+  /// Cancelling a connect during its warm-up throws, and the next call opens a new connection.
+  @Test(.timeLimit(.minutes(1))) func cancelledWarmUpThrows() async throws {
+    let log = RequestLog()
+    let device = try await FakeDevice.start { connection in
+      await log.connectionOpened()
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      try await connection.send(Data(try Self.handshakeReply()))
+      try await Task.sleep(for: .seconds(10))
+    }
+    defer { device.stop() }
+
+    let client = client(port: device.port, version: 3)
+    let connecting = Task { try await client.connect() }
+    try await Task.sleep(for: .milliseconds(500))
+    connecting.cancel()
+    let result = await connecting.result
+    #expect(throws: CancellationError.self) { try result.get() }
+
+    let reconnecting = Task { try await client.connect() }
+    try await Task.sleep(for: .milliseconds(500))
+    reconnecting.cancel()
+    _ = await reconnecting.result
+    #expect(await log.connections == 2)
   }
 }

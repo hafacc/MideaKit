@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import MideaKit
@@ -88,5 +89,20 @@ import Testing
     await #expect(throws: InvalidTimeoutError.notANumber) {
       try await Discovery.discover(timeout: .nan)
     }
+  }
+
+  /// Cancelling the task ends discovery promptly, even one with no time limit.
+  @Test(.timeLimit(.minutes(1)), arguments: [30, .infinity])
+  func cancelledDiscoveryThrows(timeout: TimeInterval) async throws {
+    let discovering = Task {
+      try await Discovery.discover(timeout: timeout, targets: ["127.0.0.1"])
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    let start = ContinuousClock.now
+    discovering.cancel()
+    let result = await discovering.result
+
+    #expect(throws: CancellationError.self) { try result.get() }
+    #expect(start.duration(to: .now) < .seconds(2))
   }
 }

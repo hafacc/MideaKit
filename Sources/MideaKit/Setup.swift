@@ -57,7 +57,7 @@ public enum Setup {
   ///   password, ``SetupError/notInAccount(_:)`` if no device could be set up and
   ///   the cloud reported a device as not in the account, or
   ///   ``SetupError/noCredentialsObtained(_:)`` if no device could be set up for
-  ///   another reason.
+  ///   another reason. If the task is cancelled, throws `CancellationError`.
   public static func run(
     account: String, password: String, devices: [DiscoveredDevice]? = nil
   ) async throws -> [DeviceCredentials] {
@@ -74,7 +74,8 @@ public enum Setup {
   ///   defaults.
   /// - Returns: Credentials for every version-2 device that answered, ready to store.
   /// - Throws: ``SetupError/noDevicesFound`` if discovery finds no devices, or
-  ///   ``SetupError/noCredentialsObtained(_:)`` if none could be set up.
+  ///   ``SetupError/noCredentialsObtained(_:)`` if none could be set up. If the task is
+  ///   cancelled, throws `CancellationError`.
   public static func run(devices: [DiscoveredDevice]? = nil) async throws
     -> [DeviceCredentials]
   {
@@ -83,6 +84,14 @@ public enum Setup {
 
   private static func run(cloud: SmartHomeCloud?, devices: [DiscoveredDevice]?) async throws
     -> [DeviceCredentials]
+  {
+    try await reportingCancellation {
+      try await provision(devices, cloud: cloud)
+    }
+  }
+
+  private static func provision(_ devices: [DiscoveredDevice]?, cloud: SmartHomeCloud?)
+    async throws -> [DeviceCredentials]
   {
     let devices: [DiscoveredDevice] =
       if let devices { devices } else { try await Discovery.discover() }
@@ -113,6 +122,8 @@ public enum Setup {
       for await outcome in group { collected.append(outcome) }
       return collected
     }
+    // Devices cut short would otherwise look like ones that failed.
+    try Task.checkCancellation()
     return try collect(outcomes)
   }
 
@@ -147,20 +158,29 @@ public enum Setup {
   ///   - device: The device, as discovered.
   ///   - session: A session from ``SmartHomeCloud/login()``; needed for version 3.
   /// - Returns: Credentials the device answered a local query with, ready to store.
-  /// - Throws: ``SetupError/accountRequired`` for a version-3 device without a
-  ///   session. Otherwise the error that best explains the failure, in this order: a
-  ///   local check error other than ``HandshakeError/rejected``, such as a timeout;
-  ///   ``CloudError/notDeviceOwner(message:)``, unless the device rejected the other
-  ///   order's pair; any other cloud error except ``CloudError/keyNotFound(udpid:)``;
-  ///   ``HandshakeError/rejected``; ``CloudError/notDeviceOwner(message:)``;
-  ///   ``CloudError/keyNotFound(udpid:)``.
+  /// - Throws: `CancellationError` if the task is cancelled,
+  ///   ``SetupError/accountRequired`` for a version-3 device without a session, or else
+  ///   the first of these that applies:
+  ///   a local check error other than ``HandshakeError/rejected``, such as a timeout;
+  ///   ``CloudError/notDeviceOwner(message:)``, if the device rejected no pair;
+  ///   any other cloud error except ``CloudError/keyNotFound(udpid:)``;
+  ///   ``HandshakeError/rejected``; ``CloudError/keyNotFound(udpid:)``.
   public static func credentials(for device: DiscoveredDevice, session: SmartHomeSession?)
     async throws -> DeviceCredentials
   {
-    guard device.version >= 3 else {
-      return try await checked(DeviceCredentials(device: device))
+    try await reportingCancellation {
+      guard device.version >= 3 else {
+        return try await checked(DeviceCredentials(device: device))
+      }
+      guard let session else { throw SetupError.accountRequired }
+      return try await acceptedCredentials(for: device, session: session)
     }
-    guard let session else { throw SetupError.accountRequired }
+  }
+
+  /// Fetch the pair for each byte order and return the one `device` accepts.
+  private static func acceptedCredentials(
+    for device: DiscoveredDevice, session: SmartHomeSession
+  ) async throws -> DeviceCredentials {
     async let littleEndian = fetchToken(session, device: device, bigEndian: false)
     async let bigEndian = fetchToken(session, device: device, bigEndian: true)
     var cloudError: (any Error)?
@@ -184,9 +204,9 @@ public enum Setup {
     throw credentialsError(check: checkError, cloud: cloudError, keyRejected: keyRejected)
   }
 
-  /// Pick the error ``credentials(for:session:)`` throws from the last non-rejection
-  /// check error, the most telling cloud error and whether a key was rejected; at least
-  /// one is set, since each pair either fails its fetch or fails its check.
+  /// Pick the error ``credentials(for:session:)`` throws from the last
+  /// non-rejection check error, the most telling cloud error and whether a key was
+  /// rejected; at least one is set, since each pair either fails its fetch or its check.
   static func credentialsError(
     check: (any Error)?, cloud: (any Error)?, keyRejected: Bool
   ) -> any Error {
@@ -225,6 +245,19 @@ public enum Setup {
         try await session.cloud.getToken(session, deviceId: device.id, bigEndian: bigEndian))
     } catch {
       return .failure(error)
+    }
+  }
+
+  /// Run `body`, throwing `CancellationError` in place of its error if the task was
+  /// cancelled: the network layers report a cancellation as errors of their own.
+  private static func reportingCancellation<T>(
+    _ body: () async throws -> T
+  ) async throws -> T {
+    do {
+      return try await body()
+    } catch {
+      try Task.checkCancellation()
+      throw error
     }
   }
 

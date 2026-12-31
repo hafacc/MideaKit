@@ -10,10 +10,17 @@ import Network
 ///
 /// The device accepts one connection at a time and may take about a second to free it.
 /// So a new connection waits until `reconnectDelay` has passed since this process last
-/// closed one to the same host and port, whichever client closed it, or gave up on
-/// one. The wait isn't part of `connectTimeout`. The default of one second isn't measured.
+/// closed one to the same host and port, whichever client closed it, or gave up on one
+/// that wasn't refused. The wait isn't part of `connectTimeout`. The default of one
+/// second isn't measured.
 ///
 /// If a timeout or the delay is NaN, calls throw ``InvalidTimeoutError/notANumber``.
+///
+/// If an open connection drops, the call reconnects and sends again once, except as
+/// noted on ``toggleDisplay(beep:)``. If opening a connection fails or times out, the
+/// call throws at once, and trying again is up to the app: wait 1 second first, then 2
+/// seconds. Trying again won't help after ``HandshakeError/rejected``. If it still
+/// fails, the device may have a new address, which ``Discovery`` can find.
 ///
 /// Being an actor, it can be held from any context — the main actor included —
 /// and its work runs on its own executor rather than the caller's. Calls on one
@@ -195,15 +202,18 @@ public actor MideaClient {
 
   /// Toggle the LED display and return the resulting state.
   ///
+  /// This is a relative change, so unlike the other calls it is never sent twice: a
+  /// lost reply throws. If the connection is found closed before the toggle is sent, the
+  /// call still reconnects once. A call that throws may still have toggled the display:
+  /// before repeating it, wait and check ``ACState/displayOn`` with ``refresh()``, since
+  /// the first reading may be old.
+  ///
   /// - Parameter beep: Whether the unit beeps to acknowledge the command.
   /// - Returns: The device's state after toggling the display.
-  /// - Throws: ``TimeoutError`` if the device doesn't answer in time,
-  ///   ``HandshakeError/rejected`` if the token/key is wrong, a ``ProtocolError``
-  ///   if the exchange fails, or a network error if the device can't be reached.
+  /// - Throws: The same errors as ``refresh()``.
   public func toggleDisplay(beep: Bool = true) async throws -> ACState {
     try await serialized {
-      // Relative command: don't retry, or a lost response double-toggles.
-      try await withConnection(retry: false) { connection in
+      try await withConnection(resend: false) { connection in
         try await connection.sendApplicationFrame(Command.toggleDisplay(beep: beep))
         return try await self.readState(connection)
       }
@@ -221,6 +231,10 @@ public actor MideaClient {
   ///   set.fanSpeed = .auto
   /// }
   /// ```
+  ///
+  /// The device can keep reporting its old state for a while after a change, so a
+  /// second `apply` soon after can undo the first. Put changes made close together in
+  /// one `apply`.
   ///
   /// If the connection drops, the same values are sent again, so a relative change
   /// (such as raising the temperature by one) isn't applied twice. A call that throws
@@ -287,8 +301,9 @@ public actor MideaClient {
     authenticatedAt = nil
   }
 
-  /// Open the connection unless a live one is already open. A device still
-  /// freeing an earlier connection could refuse it, so that is waited out first.
+  /// Open the connection unless a live one is already open. This makes one attempt:
+  /// only the app knows how long it can wait for another. A device still freeing an
+  /// earlier connection could refuse it, so that is waited out first.
   private func ensureConnected() async throws {
     // Otherwise the first read would throw this, after its request was sent.
     _ = try Duration(timeout: readTimeout)
@@ -335,38 +350,40 @@ public actor MideaClient {
     }
   }
 
-  /// Run an operation on the live connection, reconnecting and retrying once if
-  /// it fails with a transport error (e.g. the device dropped an idle
-  /// connection). `retry` should be false for non-idempotent commands (e.g. a
-  /// relative toggle) so a lost response doesn't double-apply. Protocol, auth, and
-  /// timeout errors are surfaced immediately rather than retried.
+  /// Run an operation on the live connection. If the connection drops (e.g. the
+  /// device closed it while idle), reconnect and try once more; if the reconnect
+  /// fails, throw its error. With `resend` false, for a relative command that must not
+  /// apply twice, `operation` never runs twice, but a connection found closed before it
+  /// starts is still reopened. Protocol, auth, and timeout errors are surfaced
+  /// immediately.
   private func withConnection<T>(
-    retry: Bool = true, _ operation: (MideaConnection) async throws -> T
+    resend: Bool = true, _ operation: (MideaConnection) async throws -> T
   ) async throws -> T {
-    var canRetry = retry
+    var canReconnect = true
     while true {
       try await ensureConnected()
       guard let connection else { throw ProtocolError.notAuthenticated }
+      var started = false
       do {
         try await connection.discardBufferedPackets()
+        started = true
         let result = try await operation(connection)
         // As in `ensureConnected`, the connection is dead even though the reply arrived.
         try Task.checkCancellation()
         return result
       } catch {
         // Any failure may have left the stream mid-frame, so drop the connection;
-        // the next call reconnects cleanly. Retry once for transport faults only.
+        // the next call reconnects cleanly.
         dropConnection()
-        guard canRetry, Self.isRetryable(error) else { throw error }
-        canRetry = false
+        guard canReconnect, resend || !started, Self.isDrop(error) else { throw error }
+        canReconnect = false
       }
     }
   }
 
-  /// Whether `error` is a transport-level failure worth one reconnect-and-retry:
-  /// the peer closed the socket, or the network layer faulted. Protocol/auth
-  /// errors and timeouts are not retried — a retry wouldn't change the outcome.
-  private static func isRetryable(_ error: Error) -> Bool {
+  /// Whether `error` means an open connection dropped: the peer closed the socket, or
+  /// the network layer faulted.
+  private static func isDrop(_ error: Error) -> Bool {
     if case ProtocolError.connectionClosed = error { return true }
     return error is NWError
   }

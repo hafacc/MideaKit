@@ -128,22 +128,20 @@ import Testing
     }
   }
 
-  /// A refused connection keeps retrying rather than failing, so it runs out its
-  /// whole timeout and reports that timeout instead of the refusal.
-  @Test(.timeLimit(.minutes(1))) func refusedConnectionWaitsForTimeout() async throws {
-    let device = try await FakeDevice.start { _ in }
-    let port = device.port
-    device.stop()
-    try await Task.sleep(for: .milliseconds(200))
-
+  /// A refusal is thrown at once, even with no time limit, and again by a later connect.
+  @Test(.timeLimit(.minutes(1)), arguments: [6, .infinity])
+  func refusedConnectionThrowsAtOnce(timeout: TimeInterval) async throws {
+    let port = try await FakeDevice.closedPort()
     let connection = MideaConnection(host: "127.0.0.1", port: port, deviceId: deviceId, version: 2)
     defer { connection.disconnect() }
 
     let start = ContinuousClock.now
-    await #expect(throws: TimeoutError.self) {
-      try await connection.connect(timeout: 1)
+    for _ in 0..<2 {
+      await #expect(throws: NWError.posix(.ECONNREFUSED)) {
+        try await connection.connect(timeout: timeout)
+      }
     }
-    #expect(start.duration(to: .now) > .milliseconds(900))
+    #expect(start.duration(to: .now) < .seconds(3))
   }
 
   /// An infinite timeout, or one too long for the clock to hold, waits for as long as it takes.

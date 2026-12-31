@@ -36,6 +36,15 @@ struct FakeDevice {
     throw FakeDeviceError.neverListened
   }
 
+  /// A port that refuses connections. It's closed rather than held, since a held one
+  /// never answers; see ``SilentPort``.
+  static func closedPort() async throws -> UInt16 {
+    let device = try await start { _ in }
+    device.stop()
+    try await Task.sleep(for: .milliseconds(200))
+    return device.port
+  }
+
   func stop() {
     acceptLoop.cancel()
   }

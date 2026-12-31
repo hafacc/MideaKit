@@ -4,6 +4,23 @@ import Network
 /// Thrown when a connect or read does not complete within its timeout.
 public struct TimeoutError: Error {}
 
+/// A timeout that isn't a number.
+public enum InvalidTimeoutError: Error {
+  /// The value is NaN.
+  case notANumber
+}
+
+extension Duration {
+  // Longer sleeps overflow the clock, and no process outlives a century.
+  private static let longestTimeout: TimeInterval = 100 * 365 * 24 * 3600
+
+  /// The time to sleep for a timeout in seconds, limited to between zero and a century.
+  fileprivate init(timeout: TimeInterval) throws {
+    guard !timeout.isNaN else { throw InvalidTimeoutError.notANumber }
+    self = .seconds(min(max(timeout, 0), Self.longestTimeout))
+  }
+}
+
 /// Errors from the version-3 key handshake.
 public enum HandshakeError: Error {
   /// The device turned down the token, or answered with a reply the key can't
@@ -146,9 +163,13 @@ public final class MideaConnection: @unchecked Sendable {
   /// come up until the timeout runs out.
   ///
   /// - Parameter timeout: How long, in seconds, to wait for the connection.
-  /// - Throws: ``TimeoutError`` if the timeout elapses, or a network error if
-  ///   the connection fails outright.
+  ///   Infinity waits forever; zero or less times out at once unless the
+  ///   connection is already open.
+  /// - Throws: ``TimeoutError`` if the timeout elapses,
+  ///   ``InvalidTimeoutError/notANumber`` if it is NaN, or a network error if the
+  ///   connection fails outright.
   public func connect(timeout: TimeInterval = 6) async throws {
+    let limit = try Duration(timeout: timeout)
     // A send never reports a failed connect and a receive only does so once the
     // endpoint has answered, so the state handler is the only timely signal that
     // the connect succeeded or failed. Installing it before reading `state`
@@ -181,7 +202,7 @@ public final class MideaConnection: @unchecked Sendable {
           throw CancellationError()
         }
         group.addTask {
-          try await Task.sleep(for: .seconds(timeout))
+          try await Task.sleep(for: limit)
           throw TimeoutError()
         }
         // Cancelling these two is safe: neither is inside a send or a receive,
@@ -238,9 +259,11 @@ public final class MideaConnection: @unchecked Sendable {
   /// timeout, so the stream stays in sync.
   ///
   /// - Parameter timeout: How long, in seconds, to wait for more bytes; a short
-  ///   value lets a caller probe without blocking long.
+  ///   value lets a caller probe without blocking long. Infinity waits forever;
+  ///   zero or less returns only a frame that has already arrived.
   /// - Returns: The decoded application command frame.
-  /// - Throws: ``TimeoutError`` if the timeout elapses, a ``ProtocolError`` if the
+  /// - Throws: ``TimeoutError`` if the timeout elapses,
+  ///   ``InvalidTimeoutError/notANumber`` if it is NaN, a ``ProtocolError`` if the
   ///   device closed the connection or a frame can't be decoded, or a network
   ///   error if the connection failed. Cancelling the calling task
   ///   throws `CancellationError` and leaves the connection permanently
@@ -357,6 +380,7 @@ public final class MideaConnection: @unchecked Sendable {
   /// cleanly, and a timer that fires just too late is ignored by every read but
   /// the one that armed it.
   private func readPacket(timeout: TimeInterval = 8) async throws -> [UInt8] {
+    let limit = try Duration(timeout: timeout)
     startPump()
     if let terminalError { throw terminalError }
 
@@ -364,7 +388,7 @@ public final class MideaConnection: @unchecked Sendable {
     let token = timeoutToken
     let timer = Task { [eventContinuation] in
       do {
-        try await Task.sleep(for: .seconds(timeout))
+        try await Task.sleep(for: limit)
       } catch {
         return
       }

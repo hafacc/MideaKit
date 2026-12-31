@@ -146,6 +146,96 @@ import Testing
     #expect(start.duration(to: .now) > .milliseconds(900))
   }
 
+  /// An infinite timeout, or one too long for the clock to hold, waits for as long as it takes.
+  @Test(.timeLimit(.minutes(1)), arguments: [.infinity, 1e300, 1e19, 1e10])
+  func endlessTimeoutWaitsForReply(timeout: TimeInterval) async throws {
+    let deviceId = self.deviceId
+    let device = try await FakeDevice.start { connection in
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      try await Task.sleep(for: .milliseconds(300))
+      let reply = try V2Packet.encode(deviceId: deviceId, command: [0xBB, 0x06])
+      try await connection.send(Data(reply))
+      try await Task.sleep(for: .seconds(10))
+    }
+    defer { device.stop() }
+
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2)
+    defer { connection.disconnect() }
+
+    try await connection.connect(timeout: timeout)
+    try await connection.sendApplicationFrame([0xAA, 0x01, 0x02])
+    #expect(try await connection.readApplicationFrame(timeout: timeout) == [0xBB, 0x06])
+  }
+
+  /// A connect with no time limit keeps waiting for a device that never answers, and
+  /// still stops when its task is cancelled.
+  @Test(.timeLimit(.minutes(1))) func infiniteConnectStopsOnCancel() async throws {
+    let silent = try SilentPort()
+    defer { silent.close() }
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: silent.number, deviceId: deviceId, version: 2)
+    defer { connection.disconnect() }
+
+    let connecting = Task { try await connection.connect(timeout: .infinity) }
+    try await Task.sleep(for: .milliseconds(500))
+    connecting.cancel()
+    let result = await connecting.result
+    #expect(throws: CancellationError.self) { try result.get() }
+  }
+
+  /// A zero or negative timeout has already run out, so it times out at once.
+  @Test(.timeLimit(.minutes(1)), arguments: [0, -1, -1e300, -.infinity])
+  func elapsedTimeoutTimesOut(timeout: TimeInterval) async throws {
+    let device = try await FakeDevice.start { _ in try await Task.sleep(for: .seconds(10)) }
+    defer { device.stop() }
+
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2)
+    defer { connection.disconnect() }
+
+    try await connection.connect()
+    await #expect(throws: TimeoutError.self) {
+      try await connection.readApplicationFrame(timeout: timeout)
+    }
+
+    // This port never answers, so the connect can't win the race against its timeout.
+    let silent = try SilentPort()
+    defer { silent.close() }
+    let unreachable = MideaConnection(
+      host: "127.0.0.1", port: silent.number, deviceId: deviceId, version: 2)
+    defer { unreachable.disconnect() }
+    await #expect(throws: TimeoutError.self) {
+      try await unreachable.connect(timeout: timeout)
+    }
+  }
+
+  /// A NaN timeout is refused without spoiling the connection for later calls.
+  @Test(.timeLimit(.minutes(1))) func notANumberTimeoutThrows() async throws {
+    let deviceId = self.deviceId
+    let device = try await FakeDevice.start { connection in
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      let reply = try V2Packet.encode(deviceId: deviceId, command: [0xBB, 0x07])
+      try await connection.send(Data(reply))
+      try await Task.sleep(for: .seconds(10))
+    }
+    defer { device.stop() }
+
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2)
+    defer { connection.disconnect() }
+
+    await #expect(throws: InvalidTimeoutError.notANumber) {
+      try await connection.connect(timeout: .nan)
+    }
+    try await connection.connect()
+    try await connection.sendApplicationFrame([0xAA, 0x01, 0x02])
+    await #expect(throws: InvalidTimeoutError.notANumber) {
+      try await connection.readApplicationFrame(timeout: .nan)
+    }
+    #expect(try await connection.readApplicationFrame(timeout: 3) == [0xBB, 0x07])
+  }
+
   /// Disconnecting closes the socket, which the device sees as an end of stream.
   @Test(.timeLimit(.minutes(1))) func disconnectClosesSocket() async throws {
     let deviceId = self.deviceId

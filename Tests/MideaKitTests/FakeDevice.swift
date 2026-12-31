@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 
@@ -38,6 +39,34 @@ struct FakeDevice {
   }
 }
 
+/// A port of 127.0.0.1 that never answers: macOS ignores connections to a port that is
+/// bound but not listening.
+struct SilentPort {
+  let number: UInt16
+  private let descriptor: Int32
+
+  init() throws {
+    descriptor = socket(AF_INET, SOCK_STREAM, 0)
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &address) { [descriptor] pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+        bind(descriptor, generic, length) == 0
+          && getsockname(descriptor, generic, &length) == 0
+      }
+    }
+    guard bound else { throw FakeDeviceError.neverBound }
+    number = UInt16(bigEndian: address.sin_port)
+  }
+
+  func close() {
+    Darwin.close(descriptor)
+  }
+}
+
 enum FakeDeviceError: Error {
   case neverListened
+  case neverBound
 }

@@ -22,6 +22,19 @@ private actor RequestLog {
   }
 }
 
+/// The fake device's mode and temperature byte, which starts at cooling to 22 °C.
+private actor Settings {
+  private(set) var current: UInt8 = 0x46
+  private var stored = 0
+
+  /// Take on a new setting and return how many have been stored.
+  func store(_ setting: UInt8) -> Int {
+    current = setting
+    stored += 1
+    return stored
+  }
+}
+
 @Suite struct ClientTests {
   private let deviceId: UInt64 = 0x0000_0102_0304
 
@@ -103,6 +116,90 @@ private actor RequestLog {
     #expect(throws: CancellationError.self) { try result.get() }
     #expect(try await slow.targetTemperature == 22.0)
     #expect(await log.requests == 1)
+    await client.disconnect()
+  }
+
+  /// A state response like `stateResponse`, with `setting` as its mode and temperature byte.
+  private static func stateResponse(setting: UInt8) -> [UInt8] {
+    var frame = Array(stateResponse.dropLast())
+    frame[12] = setting
+    return frame + [Frame.checksum(frame[1...])]
+  }
+
+  /// Reports the device pushes while the connection is idle don't use up the next
+  /// refresh's reads or stand in for its reply.
+  @Test(.timeLimit(.minutes(1))) func ignoresReportsPushedWhileIdle() async throws {
+    let deviceId = self.deviceId
+    let device = try await FakeDevice.start { connection in
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      var pushed = try V2Packet.encode(deviceId: deviceId, command: Self.stateResponse)
+      let notice = Frame.build(frameType: .query, body: [0xA0, 0x00, 0x00])
+      for _ in 0..<5 { pushed += try V2Packet.encode(deviceId: deviceId, command: notice) }
+      try await connection.send(Data(pushed))
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      let reply = try V2Packet.encode(
+        deviceId: deviceId, command: Self.stateResponse(setting: 0x47))
+      try await connection.send(Data(reply))
+      try await Task.sleep(for: .seconds(10))
+    }
+    defer { device.stop() }
+
+    let client = client(port: device.port)
+    #expect(try await client.refresh().targetTemperature == 22.0)
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(try await client.refresh().targetTemperature == 23.0)
+    await client.disconnect()
+  }
+
+  /// A relative change whose reply is lost is sent again as it was, not worked out
+  /// again from the state it already changed.
+  @Test(.timeLimit(.minutes(1))) func resentChangeIsAppliedOnce() async throws {
+    let deviceId = self.deviceId
+    let settings = Settings()
+    let device = try await FakeDevice.start { connection in
+      while true {
+        let received = try await connection.receive(atLeast: 1, atMost: 65536)
+        if received.metadata.endOfStream { return }
+        let command = try V2Packet.decode(Array(received.content))
+        if command[10] == 0x40, await settings.store(command[12]) == 1 { return }
+        let reply = try V2Packet.encode(
+          deviceId: deviceId, command: Self.stateResponse(setting: await settings.current))
+        try await connection.send(Data(reply))
+      }
+    }
+    defer { device.stop() }
+
+    let client = client(port: device.port)
+    let state = try await client.apply { $0.targetTemperature += 1 }
+    await client.disconnect()
+
+    #expect(state.targetTemperature == 23.0)
+  }
+
+  /// A report pushed while a change is being worked out doesn't stand in for its reply.
+  @Test(.timeLimit(.minutes(1))) func ignoresReportPushedBeforeChange() async throws {
+    let deviceId = self.deviceId
+    let device = try await FakeDevice.start { connection in
+      let report = Data(try V2Packet.encode(deviceId: deviceId, command: Self.stateResponse))
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      try await connection.send(report)
+      // Long enough apart that the client takes the first for its reply on its own.
+      try await Task.sleep(for: .milliseconds(100))
+      try await connection.send(report)
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      let reply = try V2Packet.encode(
+        deviceId: deviceId, command: Self.stateResponse(setting: 0x47))
+      try await connection.send(Data(reply))
+      try await Task.sleep(for: .seconds(10))
+    }
+    defer { device.stop() }
+
+    let client = client(port: device.port)
+    let state = try await client.apply {
+      $0.targetTemperature = 23
+      Thread.sleep(forTimeInterval: 0.3)
+    }
+    #expect(state.targetTemperature == 23.0)
     await client.disconnect()
   }
 }

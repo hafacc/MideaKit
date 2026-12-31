@@ -115,9 +115,10 @@ the order they're made: overlapping calls from a polling timer, a UI action, and
 anywhere else are safe, and a call queued behind a slow one waits its turn, its
 own timeout starting only when it runs. A connection dropped while idle is
 re-established automatically, and only transport-level errors are retried
-(protocol, auth, and timeout errors surface immediately). The cloud client, by
-contrast, is stateless after `login()` and fully `Sendable`, so
-`Setup` provisions all discovered devices concurrently.
+(protocol, auth, and timeout errors surface immediately). A resent `apply`
+carries the state already worked out, so a relative change isn't applied twice.
+The cloud client, by contrast, is stateless after `login()` and fully `Sendable`,
+so `Setup` provisions all discovered devices concurrently.
 
 ### Token endianness
 

@@ -3,9 +3,9 @@ import Network
 
 @testable import MideaKit
 
-/// A loopback stand-in for a version-2 device: it listens on an ephemeral port and
-/// runs `handler` once per inbound connection, closing that connection when the
-/// handler returns.
+/// A loopback stand-in for a version-2 device: it listens on an ephemeral port of
+/// 127.0.0.1 and runs `handler` once per inbound connection, closing that connection
+/// when the handler returns.
 struct FakeDevice {
   let port: UInt16
   private let acceptLoop: Task<Void, Never>
@@ -13,7 +13,10 @@ struct FakeDevice {
   static func start(
     _ handler: @escaping @Sendable (NetworkConnection<TCP>) async throws -> Void
   ) async throws -> FakeDevice {
-    let listener = try NetworkListener<TCP>(using: { TCP() })
+    // Listening on every address would let another program's listener on 127.0.0.1 with
+    // the same port take the connections.
+    let listener = try NetworkListener<TCP>(
+      using: .parameters { TCP() }.localEndpoint(.hostPort(host: "127.0.0.1", port: .any)))
     let acceptLoop = Task<Void, Never> {
       _ = try? await listener.run { connection in
         try await handler(connection)

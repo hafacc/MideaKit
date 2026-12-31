@@ -205,6 +205,11 @@ public actor MideaClient {
   /// }
   /// ```
   ///
+  /// If the connection drops, the same values are sent again, so a relative change
+  /// (such as raising the temperature by one) isn't applied twice. A call that throws
+  /// may still have applied the change: before repeating a relative one, wait and check
+  /// with ``refresh()``, since the first reading may be old.
+  ///
   /// - Parameter change: A closure that mutates a ``SetState`` seeded from the
   ///   device's current state.
   /// - Returns: The device's state after applying the change.
@@ -213,12 +218,24 @@ public actor MideaClient {
   ///   if the exchange fails, or a network error if the device can't be reached.
   public func apply(_ change: sending (inout SetState) -> Void) async throws -> ACState {
     try await serialized {
-      try await withConnection { connection in
-        try await connection.sendApplicationFrame(Command.getState())
-        let current = try await self.readState(connection)
-        var set = SetState(from: current)
-        change(&set)
-        try await connection.sendApplicationFrame(set.encode())
+      // The first attempt may reach the device and lose only its reply, so a retry resends the
+      // same state: running `change` on the new state would apply a relative edit twice.
+      var changed: SetState?
+      return try await withConnection { connection in
+        let set: SetState
+        if let changed {
+          set = changed
+        } else {
+          try await connection.sendApplicationFrame(Command.getState())
+          var seeded = SetState(from: try await self.readState(connection))
+          change(&seeded)
+          changed = seeded
+          set = seeded
+        }
+        let command = set.encode()
+        // A report pushed since the state was read would pass for the change's reply.
+        try await connection.discardBufferedPackets()
+        try await connection.sendApplicationFrame(command)
         return try await self.readState(connection)
       }
     }
@@ -298,23 +315,20 @@ public actor MideaClient {
   private func withConnection<T>(
     retry: Bool = true, _ operation: (MideaConnection) async throws -> T
   ) async throws -> T {
-    try await ensureConnected()
-    guard let connection else { throw ProtocolError.notAuthenticated }
-    do {
-      return try await operation(connection)
-    } catch {
-      // Any failure may have left the stream mid-frame, so drop the connection;
-      // the next call reconnects cleanly. Retry once for transport faults only.
-      dropConnection()
-      guard retry, Self.isRetryable(error) else { throw error }
-      try? await Task.sleep(for: reconnectCooldown)
+    var canRetry = retry
+    while true {
       try await ensureConnected()
-      guard let fresh = self.connection else { throw error }
+      guard let connection else { throw ProtocolError.notAuthenticated }
       do {
-        return try await operation(fresh)
+        try await connection.discardBufferedPackets()
+        return try await operation(connection)
       } catch {
+        // Any failure may have left the stream mid-frame, so drop the connection;
+        // the next call reconnects cleanly. Retry once for transport faults only.
         dropConnection()
-        throw error
+        guard canRetry, Self.isRetryable(error) else { throw error }
+        canRetry = false
+        try? await Task.sleep(for: reconnectCooldown)
       }
     }
   }

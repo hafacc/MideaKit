@@ -143,11 +143,18 @@ enum Hex {
 extension MideaClient {
   /// Create a client from stored ``DeviceCredentials``.
   ///
-  /// - Parameter credentials: The stored credentials for one device.
-  public init(credentials: DeviceCredentials) {
+  /// - Parameters:
+  ///   - credentials: The stored credentials for one device.
+  ///   - connectTimeout: Seconds to wait for a connection to open.
+  ///   - readTimeout: Seconds each read from the device may wait.
+  public init(
+    credentials: DeviceCredentials, connectTimeout: TimeInterval = 6,
+    readTimeout: TimeInterval = 8
+  ) {
     self.init(
       host: credentials.ip, port: credentials.port, deviceId: credentials.id,
-      version: credentials.version, token: credentials.token, key: credentials.key
+      version: credentials.version, token: credentials.token, key: credentials.key,
+      connectTimeout: connectTimeout, readTimeout: readTimeout
     )
   }
 }

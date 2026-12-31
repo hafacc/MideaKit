@@ -8,6 +8,8 @@ import Network
 /// handshake). The connection is re-established lazily when absent, expired, or
 /// after a failed call.
 ///
+/// If a timeout is NaN, calls throw ``InvalidTimeoutError/notANumber``.
+///
 /// Being an actor, it can be held from any context — the main actor included —
 /// and its work runs on its own executor rather than the caller's. Calls on one
 /// client are serialized in the order they're made, so overlapping calls from a
@@ -47,6 +49,8 @@ public actor MideaClient {
   private let version: Int
   private let token: [UInt8]
   private let key: [UInt8]
+  private let connectTimeout: TimeInterval
+  private let readTimeout: TimeInterval
 
   private var connection: MideaConnection?
   private var authenticatedAt: Date?
@@ -67,8 +71,8 @@ public actor MideaClient {
   private let reconnectCooldown: Duration = .seconds(1)
 
   /// Create a client for a device, given the address and keys obtained during
-  /// setup. Prefer ``init(credentials:)`` when you have stored
-  /// ``DeviceCredentials``.
+  /// setup. When you have stored ``DeviceCredentials``, prefer
+  /// ``init(credentials:connectTimeout:readTimeout:)``.
   ///
   /// - Parameters:
   ///   - host: The device's IP address or hostname.
@@ -79,8 +83,11 @@ public actor MideaClient {
   ///     ignores `token`/`key`.
   ///   - token: The authentication token bytes (empty for version 2).
   ///   - key: The session key bytes (empty for version 2).
+  ///   - connectTimeout: Seconds to wait for a connection to open.
+  ///   - readTimeout: Seconds each read from the device may wait.
   public init(
-    host: String, port: UInt16, deviceId: UInt64, version: Int, token: [UInt8], key: [UInt8]
+    host: String, port: UInt16, deviceId: UInt64, version: Int, token: [UInt8], key: [UInt8],
+    connectTimeout: TimeInterval = 6, readTimeout: TimeInterval = 8
   ) {
     self.host = host
     self.port = port
@@ -88,6 +95,8 @@ public actor MideaClient {
     self.version = version
     self.token = token
     self.key = key
+    self.connectTimeout = connectTimeout
+    self.readTimeout = readTimeout
   }
 
   /// Run `body` with a client built from `credentials`, disconnecting when it
@@ -105,13 +114,16 @@ public actor MideaClient {
   ///
   /// - Parameters:
   ///   - credentials: The stored credentials for the device.
+  ///   - connectTimeout: Seconds to wait for a connection to open.
+  ///   - readTimeout: Seconds each read from the device may wait.
   ///   - body: A closure run with the client; it connects lazily on first use.
   /// - Returns: Whatever `body` returns.
   public static nonisolated(nonsending) func withSession<T>(
-    credentials: DeviceCredentials,
-    _ body: (MideaClient) async throws -> T
+    credentials: DeviceCredentials, connectTimeout: TimeInterval = 6,
+    readTimeout: TimeInterval = 8, _ body: (MideaClient) async throws -> T
   ) async rethrows -> T {
-    let client = MideaClient(credentials: credentials)
+    let client = MideaClient(
+      credentials: credentials, connectTimeout: connectTimeout, readTimeout: readTimeout)
     do {
       let result = try await body(client)
       await client.disconnect()
@@ -266,6 +278,8 @@ public actor MideaClient {
   }
 
   private func ensureConnected() async throws {
+    // Otherwise the first read would throw this, after its request was sent.
+    _ = try Duration(timeout: readTimeout)
     if connection != nil, let authenticatedAt,
       Date().timeIntervalSince(authenticatedAt) < sessionLifetime
     {
@@ -274,10 +288,10 @@ public actor MideaClient {
     dropConnection()
     let connection = MideaConnection(host: host, port: port, deviceId: deviceId, version: version)
     do {
-      try await connection.connect()
+      try await connection.connect(timeout: connectTimeout)
       if version >= 3 {
         // V2 has no handshake, so no post-auth warm-up either.
-        try await connection.authenticate(token: token, key: key)
+        try await connection.authenticate(token: token, key: key, timeout: readTimeout)
         try await warmUp(connection)
       }
       // A cancel that lands as the last reply arrives ends the connection's reads for good.
@@ -301,7 +315,7 @@ public actor MideaClient {
     try await Task.sleep(for: warmUpFloor)
     do {
       try await connection.sendApplicationFrame(Command.getState())
-      _ = try await connection.readApplicationFrame()
+      _ = try await connection.readApplicationFrame(timeout: readTimeout)
     } catch {
       try Task.checkCancellation()
     }
@@ -349,7 +363,7 @@ public actor MideaClient {
   private func readState(_ connection: MideaConnection) async throws -> ACState {
     // Skip any unsolicited non-state frames until a 0xC0 state response.
     for _ in 0..<4 {
-      let frame = try await connection.readApplicationFrame()
+      let frame = try await connection.readApplicationFrame(timeout: readTimeout)
       if let state = try ACState.parse(frame: frame) { return state }
     }
     throw ProtocolError.noStateResponse

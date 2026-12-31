@@ -475,6 +475,32 @@ private final class PausingExecutor: TaskExecutor {
     #expect(await log.connections == 1)
   }
 
+  /// Cancelling a call that waits for a handshake reply (version 3) or a state reply
+  /// (version 2) ends it promptly and closes the connection.
+  @Test(.timeLimit(.minutes(1)), arguments: [2, 3])
+  func cancelledWaitForReplyClosesConnection(version: Int) async throws {
+    let (requests, request) = AsyncStream<Void>.makeStream()
+    let (closes, close) = AsyncStream<Void>.makeStream()
+    let device = try await FakeDevice.start { connection in
+      _ = try await connection.receive(atLeast: 1, atMost: 65536)
+      request.finish()
+      _ = try? await connection.receive(atLeast: 1, atMost: 65536)
+      close.finish()
+    }
+    defer { device.stop() }
+
+    let client = client(port: device.port, version: version)
+    let refreshing = Task { try await client.refresh() }
+    for await _ in requests {}
+    let start = ContinuousClock.now
+    refreshing.cancel()
+    let result = await refreshing.result
+    #expect(throws: CancellationError.self) { try result.get() }
+    for await _ in closes {}
+    #expect(start.duration(to: .now) < .seconds(1))
+    withExtendedLifetime(client) {}
+  }
+
   /// Cancelling a connect during its warm-up throws, and the next call opens a new connection.
   @Test(.timeLimit(.minutes(1))) func cancelledWarmUpThrows() async throws {
     let log = RequestLog()

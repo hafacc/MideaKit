@@ -37,9 +37,11 @@ public struct SetupFailure: Error {
 /// try JSONEncoder().encode(credentials).write(to: storeURL)
 /// ```
 ///
-/// A home with only version-2 devices can call ``run(devices:)`` with no account.
+/// A home with only version-2 devices can call ``run(devices:reconnectDelay:)`` with no account.
 /// To set up devices found some other way, pass them as `devices`.
 public enum Setup {
+  typealias KeyPair = (token: [UInt8], key: [UInt8])
+
   /// Discover devices, fetch and verify their keys, and return credentials to store.
   ///
   /// Signs in to the SmartHome cloud (see ``SmartHomeCloud``) only if a version-3
@@ -49,6 +51,8 @@ public enum Setup {
   ///   - account: The MSmartHome account email the devices are registered to.
   ///   - password: The MSmartHome account password.
   ///   - devices: The devices to set up; `nil` runs ``Discovery`` with its defaults.
+  ///   - reconnectDelay: Seconds to leave between closing a connection and opening the
+  ///     next; zero or less turns it off.
   /// - Returns: Credentials for every device that could be set up, ready to
   ///   store. Best-effort: a device whose key can't be fetched or that fails
   ///   local verification is omitted rather than failing the whole run.
@@ -59,40 +63,45 @@ public enum Setup {
   ///   ``SetupError/noCredentialsObtained(_:)`` if no device could be set up for
   ///   another reason. If the task is cancelled, throws `CancellationError`.
   public static func run(
-    account: String, password: String, devices: [DiscoveredDevice]? = nil
+    account: String, password: String, devices: [DiscoveredDevice]? = nil,
+    reconnectDelay: TimeInterval = 1
   ) async throws -> [DeviceCredentials] {
     try await run(
-      cloud: SmartHomeCloud(account: account, password: password), devices: devices)
+      cloud: SmartHomeCloud(account: account, password: password), devices: devices,
+      reconnectDelay: reconnectDelay)
   }
 
   /// Discover and verify version-2 devices, which need no cloud account.
   ///
   /// Version-3 devices found along the way fail with ``SetupError/accountRequired``;
-  /// use ``run(account:password:devices:)`` for them.
+  /// use ``run(account:password:devices:reconnectDelay:)`` for them.
   ///
-  /// - Parameter devices: The devices to set up; `nil` runs ``Discovery`` with its
-  ///   defaults.
+  /// - Parameters:
+  ///   - devices: The devices to set up; `nil` runs ``Discovery`` with its defaults.
+  ///   - reconnectDelay: Seconds to leave between closing a connection and opening the
+  ///     next; zero or less turns it off.
   /// - Returns: Credentials for every version-2 device that answered, ready to store.
   /// - Throws: ``SetupError/noDevicesFound`` if discovery finds no devices, or
   ///   ``SetupError/noCredentialsObtained(_:)`` if none could be set up. If the task is
   ///   cancelled, throws `CancellationError`.
-  public static func run(devices: [DiscoveredDevice]? = nil) async throws
-    -> [DeviceCredentials]
-  {
-    try await run(cloud: nil, devices: devices)
+  public static func run(
+    devices: [DiscoveredDevice]? = nil, reconnectDelay: TimeInterval = 1
+  ) async throws -> [DeviceCredentials] {
+    try await run(cloud: nil, devices: devices, reconnectDelay: reconnectDelay)
   }
 
-  private static func run(cloud: SmartHomeCloud?, devices: [DiscoveredDevice]?) async throws
-    -> [DeviceCredentials]
-  {
+  private static func run(
+    cloud: SmartHomeCloud?, devices: [DiscoveredDevice]?, reconnectDelay: TimeInterval
+  ) async throws -> [DeviceCredentials] {
     try await reportingCancellation {
-      try await provision(devices, cloud: cloud)
+      try await provision(devices, cloud: cloud, reconnectDelay: reconnectDelay)
     }
   }
 
-  private static func provision(_ devices: [DiscoveredDevice]?, cloud: SmartHomeCloud?)
-    async throws -> [DeviceCredentials]
-  {
+  private static func provision(
+    _ devices: [DiscoveredDevice]?, cloud: SmartHomeCloud?, reconnectDelay: TimeInterval
+  ) async throws -> [DeviceCredentials] {
+    guard !reconnectDelay.isNaN else { throw InvalidTimeoutError.notANumber }
     let devices: [DiscoveredDevice] =
       if let devices { devices } else { try await Discovery.discover() }
     guard !devices.isEmpty else { throw SetupError.noDevicesFound }
@@ -112,7 +121,9 @@ public enum Setup {
       for device in devices {
         group.addTask {
           do {
-            return .success(try await credentials(for: device, session: session))
+            return .success(
+              try await credentials(
+                for: device, session: session, reconnectDelay: reconnectDelay))
           } catch {
             return .failure(SetupFailure(device: device, error: error))
           }
@@ -151,12 +162,15 @@ public enum Setup {
   ///
   /// A version-3 device's key comes from the cloud through `session`. The cloud may
   /// file it under either byte order of the device id, and may answer for both with
-  /// different pairs, so this fetches both and returns the one the device accepts. A
-  /// version-2 device needs no session.
+  /// different pairs, so this fetches both and returns the one the device accepts. The
+  /// second is checked `reconnectDelay` after the first's connection closes. A version-2
+  /// device needs no session.
   ///
   /// - Parameters:
   ///   - device: The device, as discovered.
   ///   - session: A session from ``SmartHomeCloud/login()``; needed for version 3.
+  ///   - reconnectDelay: Seconds to leave between closing a connection and opening the
+  ///     next; zero or less turns it off.
   /// - Returns: Credentials the device answered a local query with, ready to store.
   /// - Throws: `CancellationError` if the task is cancelled,
   ///   ``SetupError/accountRequired`` for a version-3 device without a session, or else
@@ -165,24 +179,29 @@ public enum Setup {
   ///   ``CloudError/notDeviceOwner(message:)``, if the device rejected no pair;
   ///   any other cloud error except ``CloudError/keyNotFound(udpid:)``;
   ///   ``HandshakeError/rejected``; ``CloudError/keyNotFound(udpid:)``.
-  public static func credentials(for device: DiscoveredDevice, session: SmartHomeSession?)
-    async throws -> DeviceCredentials
-  {
+  public static func credentials(
+    for device: DiscoveredDevice, session: SmartHomeSession?, reconnectDelay: TimeInterval = 1
+  ) async throws -> DeviceCredentials {
     try await reportingCancellation {
       guard device.version >= 3 else {
-        return try await checked(DeviceCredentials(device: device))
+        return try await checked(
+          DeviceCredentials(device: device), reconnectDelay: reconnectDelay)
       }
       guard let session else { throw SetupError.accountRequired }
-      return try await acceptedCredentials(for: device, session: session)
+      return try await acceptedCredentials(for: device, reconnectDelay: reconnectDelay) {
+        try await session.cloud.getToken(session, deviceId: device.id, bigEndian: $0)
+      }
     }
   }
 
-  /// Fetch the pair for each byte order and return the one `device` accepts.
-  private static func acceptedCredentials(
-    for device: DiscoveredDevice, session: SmartHomeSession
+  /// Fetch the pair for each byte order with `fetchPair`, which is passed whether it's
+  /// big-endian, and return the one `device` accepts.
+  static func acceptedCredentials(
+    for device: DiscoveredDevice, reconnectDelay: TimeInterval,
+    fetchPair: @escaping @Sendable (Bool) async throws -> KeyPair
   ) async throws -> DeviceCredentials {
-    async let littleEndian = fetchToken(session, device: device, bigEndian: false)
-    async let bigEndian = fetchToken(session, device: device, bigEndian: true)
+    async let littleEndian = result { try await fetchPair(false) }
+    async let bigEndian = result { try await fetchPair(true) }
     var cloudError: (any Error)?
     var checkError: (any Error)?
     var keyRejected = false
@@ -193,7 +212,8 @@ public enum Setup {
       case .success(let pair):
         do {
           return try await checked(
-            DeviceCredentials(device: device, token: pair.token, key: pair.key))
+            DeviceCredentials(device: device, token: pair.token, key: pair.key),
+            reconnectDelay: reconnectDelay)
         } catch HandshakeError.rejected {
           keyRejected = true
         } catch {
@@ -204,7 +224,7 @@ public enum Setup {
     throw credentialsError(check: checkError, cloud: cloudError, keyRejected: keyRejected)
   }
 
-  /// Pick the error ``credentials(for:session:)`` throws from the last
+  /// Pick the error ``credentials(for:session:reconnectDelay:)`` throws from the last
   /// non-rejection check error, the most telling cloud error and whether a key was
   /// rejected; at least one is set, since each pair either fails its fetch or its check.
   static func credentialsError(
@@ -237,12 +257,11 @@ public enum Setup {
     }
   }
 
-  private static func fetchToken(
-    _ session: SmartHomeSession, device: DiscoveredDevice, bigEndian: Bool
-  ) async -> Result<(token: [UInt8], key: [UInt8]), any Error> {
+  private static func result(
+    _ fetch: () async throws -> KeyPair
+  ) async -> Result<KeyPair, any Error> {
     do {
-      return .success(
-        try await session.cloud.getToken(session, deviceId: device.id, bigEndian: bigEndian))
+      return .success(try await fetch())
     } catch {
       return .failure(error)
     }
@@ -262,10 +281,10 @@ public enum Setup {
   }
 
   /// Return `credentials` if the device answers a local query with them.
-  private static func checked(_ credentials: DeviceCredentials) async throws
-    -> DeviceCredentials
-  {
-    let client = MideaClient(credentials: credentials)
+  private static func checked(
+    _ credentials: DeviceCredentials, reconnectDelay: TimeInterval
+  ) async throws -> DeviceCredentials {
+    let client = MideaClient(credentials: credentials, reconnectDelay: reconnectDelay)
     do {
       _ = try await client.refresh()
       await client.disconnect()

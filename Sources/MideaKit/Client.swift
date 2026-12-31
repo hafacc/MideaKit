@@ -8,7 +8,12 @@ import Network
 /// handshake). The connection is re-established lazily when absent, expired, or
 /// after a failed call.
 ///
-/// If a timeout is NaN, calls throw ``InvalidTimeoutError/notANumber``.
+/// The device accepts one connection at a time and may take about a second to free it.
+/// So a new connection waits until `reconnectDelay` has passed since this process last
+/// closed one to the same host and port, whichever client closed it, or gave up on
+/// one. The wait isn't part of `connectTimeout`. The default of one second isn't measured.
+///
+/// If a timeout or the delay is NaN, calls throw ``InvalidTimeoutError/notANumber``.
 ///
 /// Being an actor, it can be held from any context — the main actor included —
 /// and its work runs on its own executor rather than the caller's. Calls on one
@@ -21,7 +26,7 @@ import Network
 /// unauthenticated `0x5A5A` transport with no handshake. The client selects the
 /// right one from the credentials' `version`.
 ///
-/// Construct it from the ``DeviceCredentials`` that ``Setup/run(account:password:devices:)``
+/// Construct it from the ``DeviceCredentials`` that ``Setup/run(account:password:devices:reconnectDelay:)``
 /// returns, then reuse the instance:
 ///
 /// ```swift
@@ -51,6 +56,7 @@ public actor MideaClient {
   private let key: [UInt8]
   private let connectTimeout: TimeInterval
   private let readTimeout: TimeInterval
+  private let reconnectDelay: TimeInterval
 
   private var connection: MideaConnection?
   private var authenticatedAt: Date?
@@ -66,13 +72,9 @@ public actor MideaClient {
   // floor avoids querying at the very instant auth completes.
   private let warmUpFloor: Duration = .milliseconds(200)
 
-  // The module frees its single TCP slot lazily, so reconnecting inside the same
-  // second lands on the still-held slot and squanders the one retry. Wait it out.
-  private let reconnectCooldown: Duration = .seconds(1)
-
   /// Create a client for a device, given the address and keys obtained during
   /// setup. When you have stored ``DeviceCredentials``, prefer
-  /// ``init(credentials:connectTimeout:readTimeout:)``.
+  /// ``init(credentials:connectTimeout:readTimeout:reconnectDelay:)``.
   ///
   /// - Parameters:
   ///   - host: The device's IP address or hostname.
@@ -85,9 +87,12 @@ public actor MideaClient {
   ///   - key: The session key bytes (empty for version 2).
   ///   - connectTimeout: Seconds to wait for a connection to open.
   ///   - readTimeout: Seconds each read from the device may wait.
+  ///   - reconnectDelay: Seconds to leave between closing a connection and opening the
+  ///     next; zero or less turns it off.
   public init(
     host: String, port: UInt16, deviceId: UInt64, version: Int, token: [UInt8], key: [UInt8],
-    connectTimeout: TimeInterval = 6, readTimeout: TimeInterval = 8
+    connectTimeout: TimeInterval = 6, readTimeout: TimeInterval = 8,
+    reconnectDelay: TimeInterval = 1
   ) {
     self.host = host
     self.port = port
@@ -97,6 +102,7 @@ public actor MideaClient {
     self.key = key
     self.connectTimeout = connectTimeout
     self.readTimeout = readTimeout
+    self.reconnectDelay = reconnectDelay
   }
 
   /// Run `body` with a client built from `credentials`, disconnecting when it
@@ -116,14 +122,18 @@ public actor MideaClient {
   ///   - credentials: The stored credentials for the device.
   ///   - connectTimeout: Seconds to wait for a connection to open.
   ///   - readTimeout: Seconds each read from the device may wait.
+  ///   - reconnectDelay: Seconds to leave between closing a connection and opening the
+  ///     next; zero or less turns it off.
   ///   - body: A closure run with the client; it connects lazily on first use.
   /// - Returns: Whatever `body` returns.
   public static nonisolated(nonsending) func withSession<T>(
     credentials: DeviceCredentials, connectTimeout: TimeInterval = 6,
-    readTimeout: TimeInterval = 8, _ body: (MideaClient) async throws -> T
+    readTimeout: TimeInterval = 8, reconnectDelay: TimeInterval = 1,
+    _ body: (MideaClient) async throws -> T
   ) async rethrows -> T {
     let client = MideaClient(
-      credentials: credentials, connectTimeout: connectTimeout, readTimeout: readTimeout)
+      credentials: credentials, connectTimeout: connectTimeout, readTimeout: readTimeout,
+      reconnectDelay: reconnectDelay)
     do {
       let result = try await body(client)
       await client.disconnect()
@@ -277,6 +287,8 @@ public actor MideaClient {
     authenticatedAt = nil
   }
 
+  /// Open the connection unless a live one is already open. A device still
+  /// freeing an earlier connection could refuse it, so that is waited out first.
   private func ensureConnected() async throws {
     // Otherwise the first read would throw this, after its request was sent.
     _ = try Duration(timeout: readTimeout)
@@ -286,6 +298,8 @@ public actor MideaClient {
       return
     }
     dropConnection()
+    try await LastClosed.wait(
+      Duration(timeout: reconnectDelay), after: LastClosed.Address(host: host, port: port))
     let connection = MideaConnection(host: host, port: port, deviceId: deviceId, version: version)
     do {
       try await connection.connect(timeout: connectTimeout)
@@ -323,11 +337,9 @@ public actor MideaClient {
 
   /// Run an operation on the live connection, reconnecting and retrying once if
   /// it fails with a transport error (e.g. the device dropped an idle
-  /// connection). The retry reconnects after a short cool-down so the device's
-  /// single TCP slot has time to free. `retry` should be false for non-idempotent
-  /// commands (e.g. a relative toggle) so a lost response doesn't double-apply.
-  /// Protocol, auth, and timeout errors are surfaced immediately rather than
-  /// retried.
+  /// connection). `retry` should be false for non-idempotent commands (e.g. a
+  /// relative toggle) so a lost response doesn't double-apply. Protocol, auth, and
+  /// timeout errors are surfaced immediately rather than retried.
   private func withConnection<T>(
     retry: Bool = true, _ operation: (MideaConnection) async throws -> T
   ) async throws -> T {
@@ -347,7 +359,6 @@ public actor MideaClient {
         dropConnection()
         guard canRetry, Self.isRetryable(error) else { throw error }
         canRetry = false
-        try await Task.sleep(for: reconnectCooldown)
       }
     }
   }

@@ -3,13 +3,17 @@ import Testing
 
 @testable import MideaKit
 
-/// How many connections a fake device saw open and close during setup.
+/// The connections a fake device saw during setup.
 private actor CheckLog {
-  private(set) var opens = 0
+  /// The first byte of the token each connection sent.
+  private(set) var tokens: [UInt8] = []
   private(set) var closes = 0
+  /// Whether a connection opened before every earlier one had closed.
+  private(set) var overlapped = false
 
-  func opened() {
-    opens += 1
+  func opened(tokenByte: UInt8) {
+    if closes < tokens.count { overlapped = true }
+    tokens.append(tokenByte)
   }
 
   func closed() {
@@ -125,10 +129,76 @@ private actor CheckLog {
     #expect({ if case HandshakeError.rejected = error { true } else { false } }())
   }
 
+  private static let firstPair: Setup.KeyPair = (
+    [UInt8](repeating: 1, count: 64), [UInt8](repeating: 1, count: 32)
+  )
+  private static let secondPair: Setup.KeyPair = (
+    [UInt8](repeating: 2, count: 64), [UInt8](repeating: 2, count: 32)
+  )
+
+  /// A version-3 device that accepts only `secondPair`.
+  private func startDevice(log: CheckLog) async throws -> FakeDevice {
+    try await FakeDevice.start { connection in
+      let request = try await connection.receive(atLeast: 72, atMost: 65536).content
+      await log.opened(tokenByte: request[8])
+      if Array(request[8..<72]) == Self.secondPair.token {
+        let key = Self.secondPair.key
+        try await connection.send(Data(try ClientTests.handshakeReply(key: key)))
+        while try await !connection.receive(atLeast: 1, atMost: 65536).metadata.endOfStream {
+          try await connection.send(Data(try ClientTests.encryptedStateReply(key: key)))
+        }
+      } else {
+        try await connection.send(
+          Data([0x83, 0x70, 0x00, 0x02, 0x20, 0x0F, 0x00, 0x00, 0x00, 0x00]))
+        _ = try? await connection.receive(atLeast: 1, atMost: 65536)
+      }
+      await log.closed()
+    }
+  }
+
   private func discovered(_ device: FakeDevice, version: Int) -> DiscoveredDevice {
     DiscoveredDevice(
       id: 1, ip: "127.0.0.1", port: device.port, version: version, name: "ac",
       serialNumber: nil)
+  }
+
+  private func checkPairs(
+    on device: FakeDevice, reconnectDelay: TimeInterval
+  ) async throws -> DeviceCredentials {
+    try await Setup.acceptedCredentials(
+      for: discovered(device, version: 3), reconnectDelay: reconnectDelay
+    ) { bigEndian in
+      bigEndian ? Self.secondPair : Self.firstPair
+    }
+  }
+
+  /// The second key is checked after the first key's connection closes and the delay passes.
+  @Test(.timeLimit(.minutes(1))) func secondKeyWaitsForDelay() async throws {
+    let log = CheckLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    let start = ContinuousClock.now
+    let credentials = try await checkPairs(on: device, reconnectDelay: 0.3)
+    #expect(start.duration(to: .now) >= .milliseconds(300))
+    #expect(credentials.token == Self.secondPair.token)
+    #expect(await log.tokens == [1, 2])
+    #expect(await log.overlapped == false)
+  }
+
+  /// Cancelling while the second key waits ends setup without checking it.
+  @Test(.timeLimit(.minutes(1))) func cancelledDelayStopsSetup() async throws {
+    let log = CheckLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    let checking = Task { try await checkPairs(on: device, reconnectDelay: 3600) }
+    while await log.closes == 0 { try await Task.sleep(for: .milliseconds(10)) }
+    checking.cancel()
+    let result = await checking.result
+
+    #expect(throws: CancellationError.self) { try result.get() }
+    #expect(await log.tokens == [1])
   }
 
   /// Cancelling a run throws that, not a setup error listing the devices it cut short
@@ -146,7 +216,7 @@ private actor CheckLog {
     defer { answering.stop() }
     let silent = try await FakeDevice.start { connection in
       _ = try await connection.receive(atLeast: 1, atMost: 65536)
-      await log.opened()
+      await log.opened(tokenByte: 0)
       _ = try await connection.receive(atLeast: 1, atMost: 65536)
     }
     defer { silent.stop() }
@@ -156,12 +226,19 @@ private actor CheckLog {
     }
     let running = Task { try await Setup.run(devices: devices) }
     while true {
-      if await log.closes == finished, await log.opens == 1 { break }
+      if await log.closes == finished, await !log.tokens.isEmpty { break }
       try await Task.sleep(for: .milliseconds(10))
     }
     running.cancel()
     let result = await running.result
 
     #expect(throws: CancellationError.self) { try result.get() }
+  }
+
+  /// A NaN delay is refused as such, not as a device that couldn't be set up.
+  @Test func notANumberDelayThrows() async {
+    await #expect(throws: InvalidTimeoutError.notANumber) {
+      try await Setup.run(devices: [device], reconnectDelay: .nan)
+    }
   }
 }

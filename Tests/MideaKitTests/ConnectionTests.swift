@@ -344,4 +344,22 @@ import Testing
       try await connection.readApplicationFrame(timeout: 30)
     }
   }
+
+  /// A send that finds its task cancelled throws that rather than a network error.
+  @Test(.timeLimit(.minutes(1))) func cancelledSendThrowsCancellationError() async throws {
+    let device = try await FakeDevice.start { _ in try await Task.sleep(for: .seconds(10)) }
+    defer { device.stop() }
+
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2)
+    defer { connection.disconnect() }
+
+    try await connection.connect()
+    let sending = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      try await connection.sendApplicationFrame([0xAA, 0x01, 0x02])
+    }
+    let result = await sending.result
+    #expect(throws: CancellationError.self) { try result.get() }
+  }
 }

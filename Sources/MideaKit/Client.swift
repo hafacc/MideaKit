@@ -134,14 +134,9 @@ public actor MideaClient {
   /// issued during a refresh closes the socket once that refresh is done rather
   /// than mid-frame.
   public func disconnect() async {
-    do {
-      try await serialized {
-        dropConnection()
-      }
-    } catch {
-      // Cancelled before its turn came; still close the socket the caller asked to close.
-      dropConnection()
-    }
+    // A task of its own, so that a cancelled caller still closes the socket, and only in
+    // turn. It starts at once to keep the caller's place in line.
+    await Task.immediate { try? await serialized { dropConnection() } }.value
   }
 
   /// Query and return the device's current state.
@@ -241,8 +236,8 @@ public actor MideaClient {
   }
 
   /// Run `operation` once every call made before it has finished. A call whose
-  /// task is cancelled while it waits its turn throws `CancellationError`
-  /// without ever touching the device; the calls behind it carry on.
+  /// task is cancelled while it waits its turn throws `CancellationError` at once,
+  /// without ever touching the device; the calls behind it keep waiting their turn.
   ///
   /// Only public entry points go through here — a queued operation calling
   /// another one would wait on itself.
@@ -250,10 +245,16 @@ public actor MideaClient {
     let predecessor = queueTail
     // The place in line has to be taken before the first suspension, to preserve arrival order.
     let (turn, release) = AsyncStream<Void>.makeStream()
-    queueTail = Task { for await _ in turn {} }
+    let (ready, start) = AsyncStream<Void>.makeStream()
+    queueTail = Task {
+      await predecessor?.value
+      start.finish()
+      for await _ in turn {}
+    }
     defer { release.finish() }
 
-    await predecessor?.value
+    // Unlike waiting on `predecessor`, this ends early when the task is cancelled.
+    for await _ in ready {}
     try Task.checkCancellation()
     return try await operation()
   }
@@ -279,6 +280,8 @@ public actor MideaClient {
         try await connection.authenticate(token: token, key: key)
         try await warmUp(connection)
       }
+      // A cancel that lands as the last reply arrives ends the connection's reads for good.
+      try Task.checkCancellation()
     } catch {
       connection.disconnect()  // don't leak the half-open socket
       throw error
@@ -320,14 +323,17 @@ public actor MideaClient {
       guard let connection else { throw ProtocolError.notAuthenticated }
       do {
         try await connection.discardBufferedPackets()
-        return try await operation(connection)
+        let result = try await operation(connection)
+        // As in `ensureConnected`, the connection is dead even though the reply arrived.
+        try Task.checkCancellation()
+        return result
       } catch {
         // Any failure may have left the stream mid-frame, so drop the connection;
         // the next call reconnects cleanly. Retry once for transport faults only.
         dropConnection()
         guard canRetry, Self.isRetryable(error) else { throw error }
         canRetry = false
-        try? await Task.sleep(for: reconnectCooldown)
+        try await Task.sleep(for: reconnectCooldown)
       }
     }
   }

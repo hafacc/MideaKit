@@ -141,9 +141,9 @@ private struct FrameBuffer {
 /// `@unchecked Sendable` because the receive pump is the sole owner of its frame
 /// buffer and hands finished packets over through an `AsyncStream`, while the
 /// reader-side state (`events`, `terminalError`, `timeoutToken`, `packetId`,
-/// `localKey`, `pumpTask`, `mayBeOpen`) is only touched by that single driving task.
+/// `localKey`, `isPumping`, `mayBeOpen`) is only touched by that single driving task.
 public final class MideaConnection: @unchecked Sendable {
-  private var connection: NetworkConnection<TCP>?
+  private var connection: NWConnection?
   private let address: LastClosed.Address
   private let deviceId: UInt64
   private let version: Int
@@ -156,7 +156,7 @@ public final class MideaConnection: @unchecked Sendable {
   private var packetId: UInt16 = 0
   private var localKey: [UInt8]?
 
-  private var pumpTask: Task<Void, Never>?
+  private var isPumping = false
   // Whether the device may have accepted the connection, even if this side never heard of it.
   private var mayBeOpen = false
 
@@ -172,11 +172,10 @@ public final class MideaConnection: @unchecked Sendable {
     self.deviceId = deviceId
     self.version = version
     self.address = LastClosed.Address(host: host, port: port)
-    self.connection = NetworkConnection(
-      to: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
-    ) {
-      TCP()
-    }
+    // `NetworkConnection` closes only by cancelling a task inside one of its calls, which can
+    // crash the process when it lands as the call starts.
+    self.connection = NWConnection(
+      host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
     let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
     self.events = stream.makeAsyncIterator()
     self.eventContinuation = continuation
@@ -201,15 +200,10 @@ public final class MideaConnection: @unchecked Sendable {
   public func connect(timeout: TimeInterval = 6) async throws {
     let limit = try Duration(timeout: timeout)
     guard let connection else { throw ProtocolError.connectionClosed }
-    // A send never reports a failed connect and a receive only does so once the
-    // endpoint has answered, so the state handler is the only timely signal that
-    // the connect succeeded or failed. Installing it before reading `state`
-    // leaves no gap for a `.ready` that lands between the check and the wait.
-    let (states, stateContinuation) = AsyncStream.makeStream(
-      of: NetworkConnection<TCP>.State.self)
-    connection.onStateUpdate { _, state in
-      stateContinuation.yield(state)
-    }
+    // Installing the handler before reading `state` leaves no gap for a `.ready`
+    // that lands between the check and the wait.
+    let (states, stateContinuation) = AsyncStream.makeStream(of: NWConnection.State.self)
+    connection.stateUpdateHandler = { stateContinuation.yield($0) }
     defer { stateContinuation.finish() }
 
     if connection.state == .ready {
@@ -217,8 +211,6 @@ public final class MideaConnection: @unchecked Sendable {
     } else if let error = Self.connectError(in: connection.state) {
       throw error
     } else {
-      // Nothing dials out until an operation asks for bytes, so the pump's first
-      // receive is what actually opens the socket.
       startPump()
       do {
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -233,8 +225,6 @@ public final class MideaConnection: @unchecked Sendable {
             try await Task.sleep(for: limit)
             throw TimeoutError()
           }
-          // Cancelling these two is safe: neither is inside a send or a receive,
-          // which is what would tear the whole connection down.
           defer { group.cancelAll() }
           _ = try await group.next()
         }
@@ -246,20 +236,20 @@ public final class MideaConnection: @unchecked Sendable {
   }
 
   /// The error that ends a connect in `state`, or nil if it may still succeed.
-  private static func connectError(in state: NetworkConnection<TCP>.State) -> NWError? {
+  private static func connectError(in state: NWConnection.State) -> NWError? {
     switch state {
     case .failed(let error): error
     // A refused connection doesn't dial again when the device starts listening. Other
     // reasons to wait can clear when the network path changes.
     case .waiting(let error) where error == .posix(.ECONNREFUSED): error
+    case .cancelled: .posix(.ECANCELED)
     default: nil
     }
   }
 
   /// Close the socket.
   public func disconnect() {
-    pumpTask?.cancel()
-    // Once the device has closed its side the pump is done, and only a release closes ours.
+    connection?.cancel()
     connection = nil
     if mayBeOpen {
       mayBeOpen = false
@@ -301,7 +291,8 @@ public final class MideaConnection: @unchecked Sendable {
   /// - Parameter frame: The application command frame to send.
   /// - Throws: ``ProtocolError/notAuthenticated`` if a version-3 connection hasn't
   ///   finished ``authenticate(token:key:timeout:)``, or a network error if the send
-  ///   fails.
+  ///   fails. Cancelling the calling task throws `CancellationError` and closes the
+  ///   connection.
   public func sendApplicationFrame(_ frame: [UInt8]) async throws {
     let packet = try V2Packet.encode(deviceId: deviceId, command: frame)
     // V3 wraps the 0x5A5A packet in the encrypted 8370 layer; V2 sends it bare.
@@ -426,9 +417,8 @@ public final class MideaConnection: @unchecked Sendable {
   }
 
   /// Wait for the pump to deliver the next complete packet. `timeout` bounds only
-  /// this wait: it arms a separate timer task that posts a token-tagged event,
-  /// never a cancellation of the pump — cancelling a task inside `receive` tears
-  /// the whole connection down. Every received byte therefore stays buffered
+  /// this wait: it arms a separate timer task that posts a token-tagged event and
+  /// leaves the pump alone. Every received byte therefore stays buffered
   /// across a timeout, so the stream stays in sync and a later read resumes
   /// cleanly, and a timer that fires just too late is ignored by every read but
   /// the one that armed it.
@@ -459,6 +449,8 @@ public final class MideaConnection: @unchecked Sendable {
         continue  // a stale timer armed by an earlier read
       case .ended(let error):
         terminalError = error
+        // Cancelling a send closes the connection, which can read as the device closing it.
+        try Task.checkCancellation()
         throw error
       }
     }
@@ -468,45 +460,65 @@ public final class MideaConnection: @unchecked Sendable {
     throw CancellationError()
   }
 
-  /// Start the single long-lived receive loop that feeds the event stream.
-  /// Idempotent. Keeping one receive in flight — and never cancelling it when a
-  /// reader times out — means bytes are never lost mid-stream, so the framing
-  /// stays in sync across timeouts. Cancelling this task is also what closes the
-  /// socket, so only ``disconnect()`` and `deinit` may do it. It holds the
-  /// connection, not `self`, so a dropped ``MideaConnection`` can still deinit
-  /// while a receive is pending.
+  /// Open the socket and start the single long-lived receive loop that feeds the
+  /// event stream. Idempotent. Keeping one receive in flight — and never ending it
+  /// when a reader times out — means bytes are never lost mid-stream, so the framing
+  /// stays in sync across timeouts. The loop holds the connection, not `self`, so a
+  /// dropped ``MideaConnection`` can still deinit while a receive is pending.
   private func startPump() {
-    guard pumpTask == nil, let connection else { return }
+    guard !isPumping, let connection else { return }
+    isPumping = true
     mayBeOpen = true
-    pumpTask = Task { [connection, eventContinuation, version] in
-      var frames = FrameBuffer()
-      while true {
-        do {
-          let received = try await connection.receive(atLeast: 1, atMost: 65536)
-          frames.append(received.content)
-          while let packet = (version >= 3 ? frames.extractPacket() : frames.extractV2Packet()) {
-            eventContinuation.yield(.packet(packet))
-          }
-          if received.metadata.endOfStream {
-            // A clean EOF is the peer closing the socket, not a malformed frame.
-            eventContinuation.yield(.ended(ProtocolError.connectionClosed))
-            return
-          }
-        } catch {
-          eventContinuation.yield(.ended(error))
-          return
-        }
+    connection.start(queue: DispatchQueue(label: "MideaConnection"))
+    Self.pump(connection, into: eventContinuation, version: version, frames: FrameBuffer())
+  }
+
+  /// Receive once, report every packet that completes, and go again until the stream ends.
+  private static func pump(
+    _ connection: NWConnection, into events: AsyncStream<Event>.Continuation, version: Int,
+    frames: FrameBuffer
+  ) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+      content, _, isComplete, error in
+      var frames = frames
+      if let content { frames.append(content) }
+      while let packet = (version >= 3 ? frames.extractPacket() : frames.extractV2Packet()) {
+        events.yield(.packet(packet))
+      }
+      if let error {
+        events.yield(.ended(error))
+      } else if isComplete {
+        // A clean EOF is the peer closing the socket, not a malformed frame.
+        events.yield(.ended(ProtocolError.connectionClosed))
+      } else {
+        pump(connection, into: events, version: version, frames: frames)
       }
     }
   }
 
+  /// Send `data`, closing the connection if the task is cancelled first.
   private func writeRaw(_ data: [UInt8]) async throws {
     // A caller that skips connect() still needs the pump, both to open the socket
     // and to notice the peer closing it.
     startPump()
     guard let connection else { throw ProtocolError.connectionClosed }
     do {
-      try await connection.send(Data(data))
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<Void, any Error>) in
+          connection.send(
+            content: Data(data),
+            completion: .contentProcessed { error in
+              if let error {
+                continuation.resume(throwing: error)
+              } else {
+                continuation.resume()
+              }
+            })
+        }
+      } onCancel: {
+        connection.cancel()
+      }
     } catch {
       // A send cut short by cancellation throws a network error, which reads as a drop.
       try Task.checkCancellation()

@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 import Testing
 
 @testable import MideaKit
@@ -313,7 +314,7 @@ import Testing
     }
   }
 
-  /// Cancelling the task inside a read tears the connection down for good, so the
+  /// Cancelling the task inside a read ends the connection's reads for good, so the
   /// read and every later one must fail promptly with `CancellationError` rather
   /// than hang.
   @Test(.timeLimit(.minutes(1))) func cancelledReadThrowsCancellationError() async throws {
@@ -358,6 +359,57 @@ import Testing
       try await connection.sendApplicationFrame([0xAA, 0x01, 0x02])
     }
     let result = await sending.result
+    #expect(throws: CancellationError.self) { try result.get() }
+  }
+
+  /// A cancelled send closes the connection, so a later connect throws at once rather
+  /// than waiting for it to open.
+  @Test(.timeLimit(.minutes(1))) func connectAfterCancelledSendThrows() async throws {
+    let device = try await FakeDevice.start { _ in try await Task.sleep(for: .seconds(10)) }
+    defer { device.stop() }
+
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2)
+    defer { connection.disconnect() }
+
+    try await connection.connect()
+    let sending = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      try await connection.sendApplicationFrame([0xAA, 0x01, 0x02])
+    }
+    _ = await sending.result
+    await #expect(throws: NWError.posix(.ECANCELED)) { try await connection.connect(timeout: 5) }
+  }
+
+  /// Cancelling a send that waits for a device that stopped reading ends it promptly.
+  @Test(.timeLimit(.minutes(1))) func cancelledBlockedSendThrows() async throws {
+    let device = try await FakeDevice.start { _ in try await Task.sleep(for: .seconds(30)) }
+    defer { device.stop() }
+
+    let connection = MideaConnection(
+      host: "127.0.0.1", port: device.port, deviceId: deviceId, version: 2)
+    defer { connection.disconnect() }
+
+    try await connection.connect()
+    let finished = Atomic(0)
+    let sending = Task {
+      let frame = [UInt8](repeating: 0, count: 60000)
+      while true {
+        try await connection.sendApplicationFrame(frame)
+        finished.add(1, ordering: .relaxed)
+      }
+    }
+    // The sends block once the socket's buffers are full, and the count stops.
+    var earlier = -1
+    while finished.load(ordering: .relaxed) != earlier {
+      earlier = finished.load(ordering: .relaxed)
+      try await Task.sleep(for: .milliseconds(300))
+    }
+
+    let start = ContinuousClock.now
+    sending.cancel()
+    let result = await sending.result
+    #expect(start.duration(to: .now) < .seconds(1))
     #expect(throws: CancellationError.self) { try result.get() }
   }
 

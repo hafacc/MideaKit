@@ -45,7 +45,7 @@ private actor Settings {
   /// A version-2 device that answers every request with `stateResponse` after
   /// `replyDelay`, recording what it saw in `log`.
   private func startDevice(
-    log: RequestLog, replyDelay: Duration
+    log: RequestLog, replyDelay: Duration = .zero
   ) async throws -> FakeDevice {
     let deviceId = self.deviceId
     return try await FakeDevice.start { connection in
@@ -201,5 +201,32 @@ private actor Settings {
     }
     #expect(state.targetTemperature == 23.0)
     await client.disconnect()
+  }
+
+  /// A state with a NaN target temperature is refused without connecting.
+  @Test(.timeLimit(.minutes(1))) func notANumberStateDoesNotConnect() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    let client = client(port: device.port)
+    var set = SetState(from: try #require(try ACState.parse(frame: Self.stateResponse)))
+    set.targetTemperature = .nan
+    await #expect(throws: SetStateError.targetTemperatureNotANumber) {
+      try await client.apply(set)
+    }
+    #expect(await log.connections == 0)
+  }
+
+  /// A change to a NaN target temperature is refused, with no change sent.
+  @Test(.timeLimit(.minutes(1))) func notANumberChangeThrows() async throws {
+    let log = RequestLog()
+    let device = try await startDevice(log: log)
+    defer { device.stop() }
+
+    await #expect(throws: SetStateError.targetTemperatureNotANumber) {
+      try await client(port: device.port).apply { $0.targetTemperature = .nan }
+    }
+    #expect(await log.requests == 1)
   }
 }

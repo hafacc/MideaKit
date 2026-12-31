@@ -71,6 +71,7 @@ its turn on the one connection, and starts its own timeout only when it runs.
 - ``SetupFailure``
 - ``DiscoveryError``
 - ``CloudError``
+- ``SetStateError``
 - ``TimeoutError``
 - ``HandshakeError``
 - ``ProtocolError``

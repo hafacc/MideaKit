@@ -165,6 +165,12 @@ public enum Command {
   }
 }
 
+/// A ``SetState`` that can't be turned into a command.
+public enum SetStateError: Error {
+  /// The target temperature is NaN.
+  case targetTemperatureNotANumber
+}
+
 /// The full settable state, used to build a control command. Start from
 /// the current `ACState` and override the fields you want to change so the
 /// device keeps everything else as-is.
@@ -221,7 +227,10 @@ public struct SetState: Sendable {
   /// Encode this state into a control command for the device.
   ///
   /// - Returns: The encoded command frame.
-  public func encode() -> [UInt8] {
+  /// - Throws: ``SetStateError/targetTemperatureNotANumber`` if the target
+  ///   temperature is NaN.
+  public func encode() throws -> [UInt8] {
+    guard !targetTemperature.isNaN else { throw SetStateError.targetTemperatureNotANumber }
     let controlSource: UInt8 = 0x02
     let beepByte: UInt8 = beep ? 0x40 : 0
     let powerByte: UInt8 = powerOn ? 0x01 : 0

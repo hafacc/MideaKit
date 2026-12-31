@@ -51,26 +51,34 @@ import Testing
     #expect(decoded == command)
   }
 
-  @Test func targetTemperatureClampsToSupportedRange() {
-    let base = ACState(
-      powerOn: true, targetTemperature: 22, mode: .auto, fanSpeed: .auto,
-      indoorTemperature: nil, outdoorTemperature: nil, swingMode: .off,
-      eco: false, turbo: false, sleep: false, fahrenheit: false, purifier: false,
-      displayOn: true, filterAlert: false, freezeProtection: false, targetHumidity: nil)
+  private let base = ACState(
+    powerOn: true, targetTemperature: 22, mode: .auto, fanSpeed: .auto,
+    indoorTemperature: nil, outdoorTemperature: nil, swingMode: .off,
+    eco: false, turbo: false, sleep: false, fahrenheit: false, purifier: false,
+    displayOn: true, filterAlert: false, freezeProtection: false, targetHumidity: nil)
 
+  @Test func targetTemperatureClampsToSupportedRange() throws {
     // Drop the trailing message id, body CRC, and frame checksum — only those
     // vary between calls (the message id is a global counter).
-    func temperatureBytes(_ value: Double) -> [UInt8] {
+    func temperatureBytes(_ value: Double) throws -> [UInt8] {
       var set = SetState(from: base)
       set.targetTemperature = value
-      return Array(set.encode().dropLast(3))
+      return Array(try set.encode().dropLast(3))
     }
 
     // Out-of-range setpoints snap to the 17–30°C bounds instead of wrapping.
-    #expect(temperatureBytes(60) == temperatureBytes(30))
-    #expect(temperatureBytes(-5) == temperatureBytes(17))
+    #expect(try temperatureBytes(60) == temperatureBytes(30))
+    #expect(try temperatureBytes(-5) == temperatureBytes(17))
+    #expect(try temperatureBytes(.infinity) == temperatureBytes(30))
+    #expect(try temperatureBytes(-.infinity) == temperatureBytes(17))
     // Sanity: an in-range value still encodes distinctly from the clamp target.
-    #expect(temperatureBytes(22) != temperatureBytes(30))
+    #expect(try temperatureBytes(22) != temperatureBytes(30))
+  }
+
+  @Test func targetTemperatureNotANumberThrows() {
+    var set = SetState(from: base)
+    set.targetTemperature = .nan
+    #expect(throws: SetStateError.targetTemperatureNotANumber) { try set.encode() }
   }
 
   /// Named values print by name, and values without a name are kept and shown by number.
